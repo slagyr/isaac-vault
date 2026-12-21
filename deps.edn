@@ -7,7 +7,8 @@
         org.slf4j/slf4j-nop {:mvn/version "2.0.17"}}
  :aliases
  {:test {:extra-paths ["spec"] :extra-deps {speclj/speclj {:mvn/version "3.14.1"}}}
-  :spec {:main-opts ["-m" "speclj.main"]}
-  :features {:extra-paths ["feature-steps"]
+  :spec {:jvm-opts ["--enable-native-access=ALL-UNNAMED" "-Dslf4j.internal.verbosity=WARN"] :main-opts ["-m" "speclj.main"]}
+  :features {:jvm-opts ["--enable-native-access=ALL-UNNAMED" "-Dslf4j.internal.verbosity=WARN"]
+             :extra-paths ["feature-steps"]
              :extra-deps {io.github.slagyr/gherclj {:git/tag "v1.3.0" :git/sha "9c3bb1d"}}
              :main-opts ["-m" "gherclj.main" "-s" "isaac.vault.features.steps" "-F" "clojure/speclj"]}}}
