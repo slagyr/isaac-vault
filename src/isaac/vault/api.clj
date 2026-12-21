@@ -1,0 +1,44 @@
+(ns isaac.vault.api
+  (:require [isaac.vault.broker :as broker]
+            [isaac.vault.json :as json]))
+
+(def PARAMS {"site" :site "max" :max})
+(def INVALID {:error "invalid request"})
+(def UNAVAILABLE {:error "broker unavailable"})
+
+(defn- request-id? [v]
+  (and (string? v) (boolean (re-matches #"req-[1-9][0-9]{0,18}" v))))
+
+(defn- parse [message]
+  (try (json/read-json message) (catch Exception _ nil)))
+
+(defn- params-map [params]
+  (when (map? params)
+    (into {} (map (fn [[k v]] [(get PARAMS k k) v])) params)))
+
+(defn agent [broker message]
+  (try
+    (let [{:strs [op id action params] :as payload} (parse message)]
+      (case op
+        "request" (if (= #{"op" "action" "params"} (set (keys payload)))
+                    (broker/request! broker action (params-map params)) INVALID)
+        "status" (if (and (= #{"op" "id"} (set (keys payload))) (request-id? id))
+                   (broker/status broker id) INVALID)
+        INVALID))
+    (catch Exception _ UNAVAILABLE)))
+
+(defn- client-result [status]
+  [(if (= "refused" status) 403 200) {:status status}])
+
+(defn client [broker method path proof]
+  (try
+    (let [[_ op id] (re-matches #"/(challenge|approve|deny)/(req-[1-9][0-9]{0,18})" path)]
+      (cond
+        (= ["GET" "/pending"] [method path]) [200 (broker/pending broker)]
+        (= ["GET" "challenge"] [method op]) (if-let [options (broker/challenge-options broker id)]
+                                                [200 (json/read-json options)] [404 {:error "not found"}])
+        (= ["POST" "approve"] [method op]) (client-result (if (map? (parse proof))
+                                                             (broker/approve! broker id proof) "refused"))
+        (= ["POST" "deny"] [method op]) (client-result (broker/deny! broker id))
+        :else [404 {:error "not found"}]))
+    (catch Exception _ [503 UNAVAILABLE])))

@@ -1,7 +1,7 @@
 (ns isaac.vault.approval
-  (:require [isaac.vault.integrity :as integrity])
-  (:import (com.fasterxml.jackson.databind ObjectMapper)
-           (com.yubico.webauthn AssertionRequest AssertionResult CredentialRepository FinishAssertionOptions
+  (:require [isaac.vault.integrity :as integrity]
+            [isaac.vault.json :as json])
+  (:import (com.yubico.webauthn AssertionRequest AssertionResult CredentialRepository FinishAssertionOptions
                                  RegisteredCredential RelyingParty)
            (com.yubico.webauthn.data AuthenticatorAssertionResponse ByteArray PublicKeyCredential
                                       PublicKeyCredentialDescriptor PublicKeyCredentialRequestOptions
@@ -73,10 +73,8 @@
         (.validateSignatureCounter false)
         .build)))
 
-(def JSON (ObjectMapper.))
-
 (defn- same-context? [^AuthenticatorAssertionResponse response]
-  (let [data (.readTree JSON (.getBytes (.getClientDataJSON response)))
+  (let [data (.readTree json/MAPPER (.getBytes (.getClientDataJSON response)))
         cross (.get data "crossOrigin")]
     (and (or (nil? cross) (and (.isBoolean cross) (not (.booleanValue cross))))
          (not (.has data "topOrigin")))))
