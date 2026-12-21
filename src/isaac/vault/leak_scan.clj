@@ -12,11 +12,12 @@
               (recur (subs window (max 0 (- (count window) (dec (count token))))))))))))
 
 (defn environment-hits [token launchd process-lines]
-  (let [hits (for [line process-lines :when (str/includes? line token)]
-               (or (some (fn [[_ k value]]
-                           (when (str/includes? value token) (str "env " k)))
-                         (re-seq #"(?:^|\s)([A-Za-z_][A-Za-z0-9_]*)=(.*?)(?=\s[A-Za-z_][A-Za-z0-9_]*=|$)" line))
-                   "agent process environment or arguments"))]
+  (let [hits (mapcat (fn [line]
+                       (when (str/includes? line token)
+                         (or (seq (keep (fn [[_ k value]] (when (str/includes? value token) (str "env " k)))
+                                        (re-seq #"(?:^|\s)([A-Za-z_][A-Za-z0-9_]*)=(.*?)(?=\s[A-Za-z_][A-Za-z0-9_]*=|$)" line)))
+                             ["agent process environment or arguments"])))
+                     process-lines)]
     (vec (distinct (cond-> (vec hits) (str/includes? launchd token) (conj "launchd environment"))))))
 
 ;; Token lifetime is limited to an anonymous pipe and this root-owned scanner's memory.

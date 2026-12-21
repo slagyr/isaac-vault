@@ -20,7 +20,70 @@ pinned in `adapters/onepassword/package-lock.json`. Install them with
 `npm ci --ignore-scripts` in that directory. Live 1Password and a real browser
 are not exercised in CI.
 
-## Run
+## Install on macOS (operator only)
+
+Do not run setup from an Isaac session. Review and install a pinned copy of the
+vault, its dependencies, the Node SDK sidecar, and the trusted executor on
+root-owned, non-agent-writable paths. Package `src/` and `resources/` together
+in a jar; resolve `clojure -Spath` as a build user, and install the resulting
+jars separately. Do not run the Clojure CLI or a package manager as root from
+an agent checkout. Run the pinned JVM entry point via a root-owned command
+named `isaac-vault`; e.g. an operator-written wrapper ending in:
+
+```sh
+ulimit -c 0 || exit 1
+exec "$TRUSTED_JAVA" --enable-native-access=ALL-UNNAMED -cp "$TRUSTED_CP" clojure.main -m isaac.vault.main "$@"
+```
+
+In the installed wrapper use fixed, vetted paths, not caller-supplied values.
+Invoke `sudo isaac-vault setup CONFIG` from a local terminal with the absolute
+path of a root-owned EDN file. Setup takes these values in addition to `:policy`,
+`:onepassword`, `:executor-factory`, `:approval-origin`, `:agent-user` and
+`:client-port` described below:
+
+| Key | Value |
+| --- | --- |
+| `:broker-user`, `:witness-user` | Distinct unused local service-account names, e.g. `_isaacvault`, `_isaacwitness`. |
+| `:java`, `:classpath` | Absolute canonical path of the trusted Java 21+ executable and a vector of absolute canonical jar paths. |
+| `:tailscale` | Absolute canonical path of the trusted Tailscale CLI. Setup verifies but does not change Serve or Funnel. |
+| `:funnel-origin` | The current public HTTPS origin. The approval origin must use a different, explicit HTTPS port. |
+
+1. Reserve an unused loopback port on the trusted host. Configure Tailscale
+   **Serve**, not Funnel, with `tailscale serve --bg --https="$APPROVAL_PORT"
+   "http://127.0.0.1:$BROKER_PORT"`. Use the exact port-inclusive HTTPS origin
+   reported by Serve. Do not proxy the broker from the public hostname/path
+   or give the agent Tailscale operator privileges. Recheck after relay changes.
+2. Remove old token copies and disable 1Password desktop-app CLI integration
+   for the agent's account. Check cached sign-ins manually; searching files for
+   a literal token cannot certify desktop integration, encrypted caches, old
+   copies, or host-wide absence. Rotate any token previously reachable by the
+   agent and use a read-only service account scoped to the dedicated vault.
+3. Enter the new token at the masked prompt. Setup stages it in a root-private
+   directory, checks active agent process launch environments, the launchd
+   token variable, and the known Isaac/1Password config paths. It reports
+   locations and will not install if it finds a copy or cannot finish the
+   scan. It never removes operator-owned config, and refuses symlinks in
+   scanned config trees rather than silently skipping them. If other paths or
+   env loaders are used, audit those separately. Stop and inspect any partial
+   install before retrying; setup will not replace existing service accounts,
+   launchd files, or vault state.
+4. Open `/enroll` at the exact approval origin in a current browser, enter the
+   terminal-only code and register one passkey within five minutes. Never paste
+   the code into a chat or URL. `sudo isaac-vault revoke-key ID` (credential ID
+   or label) revokes the key from a root terminal. Revocation never reopens
+   first enrollment; a lost key requires an operator-managed recovery.
+5. Confirm `isaac-vault witness check` from a privileged operator context and
+   monitor the witness job's stderr for `witness/missing-seq` and
+   `witness/verification-failed`. The witness checks every minute; a transient
+   commit/publication gap can warrant a second check. Forward its warnings and
+   checkpoints independently if witness-host compromise is in scope. Before
+   live use, verify the agent cannot read the token, edit the installed code,
+   change Serve or write the witness journal.
+
+The standalone `isaac-vault setup` is the privileged entry point. Do not run
+this through Isaac's agent process. Registry/approval-source wiring is separate.
+
+## Run without the installer
 
 Use `clojure -M:broker serve "$VAULT_CONFIG"`, with an operator-supplied EDN file
 outside the repository, in a broker-owned mode-0700 directory. The config, MAC
@@ -56,7 +119,9 @@ executor response, secret, page output, or cookie is part of the agent result.
   result with an opaque session handle; the API does not redeem handles.
 * **Client:** `GET /pending`, `GET /challenge/{id}` for WebAuthn get options,
   `POST /approve/{id}` with the browser's assertion JSON, and `POST /deny/{id}`.
-  No registration from either API. Approval and execution are separate:
+  With setup enrollment enabled, `GET /enroll` serves the local bootstrap page
+  and `POST /register/options` / `POST /register` require the one-time terminal
+  code. Enrollment is never available on the agent socket. Approval and execution are separate:
   an accepted assertion can still produce a failed agent action.
 * **Audit:** collect daemon stdout in an independent append-only sink. Each
   committed event emits a JSON checkpoint with `seq` and `digest`.

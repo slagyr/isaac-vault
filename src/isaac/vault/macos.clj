@@ -2,7 +2,6 @@
   (:require [clojure.edn :as edn]
             [clojure.string :as str]
             [isaac.vault.deployment :as deployment]
-            [isaac.vault.enrollment :as enrollment]
             [isaac.vault.integrity :as integrity]
             [isaac.vault.json :as json]
             [isaac.vault.leak-scan :as scan]
@@ -13,14 +12,14 @@
            (java.nio.file Files LinkOption OpenOption Path StandardOpenOption)
            (java.nio.file.attribute FileAttribute PosixFilePermissions)
            (java.util Arrays)
-           (java.util.concurrent Callable Executors TimeUnit)))
+           (java.util.concurrent Callable Executors TimeUnit)
+           (java.util.concurrent.locks LockSupport)))
 
 (def BASE "/private/var/db/isaac-vault")
 (def PLISTS "/Library/LaunchDaemons")
 (def DS "/usr/bin/dscl")
 (def LAUNCH "/bin/launchctl")
 (def CHMOD "/bin/chmod")
-(def ATTRS (make-array FileAttribute 0))
 (def NOFOLLOW (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
 
 (defn- fail! [] (throw (ex-info "macOS provisioning failed" {})))
@@ -113,8 +112,8 @@
   (-command! [CHMOD "-N" file])
   (-command! [CHMOD mode file])
   (doseq [entry acl] (-command! [CHMOD "+a" (str "user:" entry) file]))
-  (when flags (-command! ["/usr/bin/chflags" flags file]))
-  (when (not= owner "root") (-command! ["/usr/sbin/chown" owner file])))
+  (when (not= owner "root") (-command! ["/usr/sbin/chown" owner file]))
+  (when flags (-command! ["/usr/bin/chflags" flags file])))
 
 (defn- secure-create! [s mode directory?]
   (let [attr (PosixFilePermissions/asFileAttribute (PosixFilePermissions/fromString mode))]
@@ -125,41 +124,47 @@
   (Files/writeString (path file) content
                      (into-array OpenOption [StandardOpenOption/WRITE LinkOption/NOFOLLOW_LINKS])))
 
+(defn- discard-stage! [_]
+  (let [{:keys [broker-home token]} (deployment/paths BASE)]
+    (doseq [f [token broker-home BASE]] (Files/deleteIfExists (path f)))))
+
 (defn- stage-token! [_ token]
   (let [{:keys [broker-home] token-path :token} (deployment/paths BASE)]
     (secure-create! BASE "rwx------" true)
-    (secure-create! broker-home "rwx------" true)
-    (secure-create! token-path "rw-------" false)
-    (write-new! token-path token)))
+    (try
+      (secure-create! broker-home "rwx------" true)
+      (secure-create! token-path "rw-------" false)
+      (write-new! token-path token)
+      (catch Exception e (discard-stage! nil) (throw e)))))
 
 (defn- occupied-uids []
   (into #{} (keep #(some-> (re-find #"\s(\d+)\s*$" %) second parse-long))
         (str/split-lines (-command! [DS "." "-list" "/Users" "UniqueID"]))))
 
-(defn- service-user! [user home uid]
-  (let [record (str "/Users/" user)]
+(defn- service-user! [{:keys [name home shell]} uid]
+  (let [record (str "/Users/" name)]
     (-command! [DS "." "-create" record])
-    (doseq [[k v] [["UserShell" "/usr/bin/false"] ["Password" "*"] ["IsHidden" "1"]
+    (doseq [[k v] [["UserShell" shell] ["Password" "*"] ["IsHidden" "1"]
                    ["UniqueID" (str uid)] ["PrimaryGroupID" "1"] ["NFSHomeDirectory" home]]]
       (-command! [DS "." "-create" record k v]))))
 
-(defn- broker-config [settings code]
-  (let [{:keys [socket admin-socket db token mac-key]} (deployment/paths BASE)]
-    (assoc (select-keys settings [:approval-origin :agent-user :client-port :onepassword :policy :executor-factory])
-           :mac-key-file mac-key :token-file token :db-path db :socket-path socket :socket-agent-acl? true :admin-socket-path admin-socket
-           :credentials [] :enrollment {:code-hash (integrity/hash-edn code)
-                                        :expires (+ (System/currentTimeMillis) enrollment/LIFETIME_MS)})))
+(defn- await-broker! [socket]
+  (let [deadline (+ (System/nanoTime) (.toNanos TimeUnit/SECONDS 30))]
+    (loop []
+      (when-not (Files/exists (path socket) NOFOLLOW)
+        (when (>= (System/nanoTime) deadline) (fail!))
+        (LockSupport/parkNanos 50000000)
+        (recur)))))
 
-(defn- install! [{:keys [broker-user witness-user] :as settings} code]
-  (let [{:keys [broker-home collector-home pipe config mac-key db token]} (deployment/paths BASE)
-        {:keys [directories files] pipe-mode :pipe} (deployment/layout settings BASE)
+(defn- install! [settings code]
+  (let [{:keys [broker-home pipe config mac-key db token admin-socket]} (deployment/paths BASE)
+        {:keys [users directories files] pipe-mode :pipe} (deployment/layout settings BASE)
         [broker-uid witness-uid] (take 2 (remove (occupied-uids) (range 400 500)))]
     (when-not witness-uid (fail!))
-    (service-user! broker-user broker-home broker-uid)
-    (service-user! witness-user collector-home witness-uid)
+    (doseq [[user uid] (map vector users [broker-uid witness-uid])] (service-user! user uid))
     (doseq [dir (remove #{BASE broker-home} (keys directories))] (secure-create! dir "rwx------" true))
     (doseq [file (remove #{token} (keys files))] (secure-create! file "rw-------" false))
-    (write-new! config (pr-str (broker-config settings code)))
+    (write-new! config (pr-str (deployment/broker-config settings BASE code (System/currentTimeMillis))))
     (write-new! mac-key (integrity/nonce))
     (with-open [_ (store/open! db)])
     (-command! ["/usr/bin/mkfifo" "-m" "600" pipe])
@@ -177,6 +182,7 @@
           (doseq [file files]
             (-command! [LAUNCH "bootstrap" "system" file])
             (swap! loaded conj file))
+          (await-broker! admin-socket)
           (catch Exception e
             (doseq [file (reverse @loaded)]
               (try (-command! [LAUNCH "bootout" "system" file]) (catch Exception _ nil)))
@@ -195,7 +201,7 @@
                              (try (String. value) (finally (Arrays/fill value (char 0)))))
              :terminal-line! #(doto (.writer ^java.io.Console @tty) (.println ^String %) .flush)
              :preflight! preflight!
-             :stage-token! stage-token!
+             :stage-token! stage-token! :discard-staged! discard-stage!
              :reachable-token! (fn [settings token] (scan/macos-hits -command! (user-info (:agent-user settings)) token))
              :install! install!})
       #(read-settings! file))))

@@ -15,16 +15,21 @@
 
 (defn- failure [& lines] {:exit 1 :lines (vec lines)})
 
-(defn- handoff! [{:keys [read-token! write-token! reachable-token! install! terminal-line!]} settings]
+(defn- handoff! [{:keys [read-token! write-token! reachable-token! install! terminal-line! discard-staged!]} settings]
   (let [token (read-token!)]
     (if-not (and (string? token) (<= 1 (count token) 4096) (re-matches #"[!-~]+" token))
       (failure "no valid token entered")
       (do
         (write-token! settings token)
-        (if-let [places (seq (reachable-token! settings token))]
-          {:exit 1 :lines (mapv (fn [place]
-                                 (str "token still reachable by " (:agent-user settings) ": "
-                                      (str/replace place token "[redacted]"))) places)}
+        (if-let [places (try (seq (reachable-token! settings token))
+                             (catch Exception e
+                               (when discard-staged! (discard-staged! settings))
+                               (throw e)))]
+          (do
+            (when discard-staged! (discard-staged! settings))
+            {:exit 1 :lines (mapv (fn [place]
+                                   (str "token still reachable by " (:agent-user settings) ": "
+                                        (str/replace place token "[redacted]"))) places)})
           (let [code (integrity/nonce)]
             (install! settings code)
             (terminal-line! (str "One-time passkey registration code: " code))

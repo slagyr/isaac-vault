@@ -55,4 +55,7 @@
   (with-open [db (store/open-audit! db) reader (io/reader path :encoding "UTF-8")]
     (let [observed (atom [])]
       (collect! reader #(swap! observed conj %))
-      (check! @observed (store/audit-checkpoints db) alert!))))
+      (let [result (check! @observed (store/audit-checkpoints db) alert!)]
+        (if-not (:ok result) result
+          (let [chain (store/verify-audit db (peek @observed))]
+            (if (:ok chain) result {:ok false :mismatch (:entry chain)})))))))

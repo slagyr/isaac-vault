@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Isaac Vault passkey setup</title></head>
+<body>
+<h1>Register the first Isaac Vault passkey</h1>
+<form id="enroll" action="/enroll" method="post" autocomplete="off">
+  <label>Key label <input id="label" required maxlength="64" pattern="[A-Za-z0-9_\-]+"></label>
+  <label>Code from the setup terminal <input id="code" type="password" required maxlength="128"></label>
+  <button type="submit">Register passkey</button>
+</form>
+<p id="status" role="status"></p>
+<script src="/enroll.js" defer></script>
+</body>
+</html>

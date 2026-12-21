@@ -41,3 +41,13 @@
   (it "prints the enrollment code only to the terminal after installing"
     (should= {:exit 0 :lines []} (sut/setup! @host (constantly SETTINGS)))
     (should= [:preflight :write-token :scan :install :terminal] @@calls)))
+
+(describe "Safe setup retry"
+  (it "discards only its own staging area if a reachable copy prevents installation"
+    (let [calls (atom [])
+          host {:root? (constantly true) :terminal? (constantly true) :preflight! identity
+                :read-token! (constantly "fixture-token") :write-token! (fn [_ _] (swap! calls conj :stage))
+                :reachable-token! (fn [_ _] ["env OP_SERVICE_ACCOUNT_TOKEN"])
+                :discard-staged! (fn [_] (swap! calls conj :discard))}]
+      (should= 1 (:exit (sut/setup! host (constantly SETTINGS))))
+      (should= [:stage :discard] @calls))))

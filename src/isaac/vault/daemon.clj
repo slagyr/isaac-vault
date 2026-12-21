@@ -1,5 +1,6 @@
 (ns isaac.vault.daemon
-  (:require [isaac.vault.admin :as admin]
+  (:require [clojure.java.io :as io]
+            [isaac.vault.admin :as admin]
             [isaac.vault.api :as api]
             [isaac.vault.broker :as broker]
             [isaac.vault.enrollment :as enrollment]
@@ -7,7 +8,7 @@
             [isaac.vault.json :as json])
   (:import (com.sun.net.httpserver HttpExchange HttpHandler HttpServer)
            (java.io ByteArrayInputStream ByteArrayOutputStream Closeable InputStream)
-           (java.net InetAddress InetSocketAddress StandardProtocolFamily UnixDomainSocketAddress)
+           (java.net URI InetAddress InetSocketAddress StandardProtocolFamily UnixDomainSocketAddress)
            (java.nio.channels Channels ServerSocketChannel SocketChannel)
            (java.nio.file Files LinkOption Path)
            (java.nio.file.attribute PosixFileAttributeView PosixFilePermissions)
@@ -99,16 +100,31 @@
           (if registration? (api/registration broker method path proof) (api/client broker method path proof)))
         (catch Exception _ [400 api/INVALID])))))
 
+(defn enrollment-page [origin authority method path]
+  (when (and (= "GET" method) (= (.getAuthority (URI. origin)) authority))
+    (when-let [[resource content-type] (case path
+                                        "/enroll" ["enroll.html" "text/html; charset=utf-8"]
+                                        "/enroll.js" ["enroll.js" "text/javascript; charset=utf-8"]
+                                        nil)]
+      [200 {"Content-Type" content-type "Cache-Control" "no-store" "X-Content-Type-Options" "nosniff"
+            "Content-Security-Policy" "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+            "Referrer-Policy" "no-referrer"}
+       (slurp (io/resource (str "isaac/vault/" resource)) :encoding "UTF-8")])))
+
 (defn- client-handler [broker origin]
   (reify HttpHandler
     (handle [_ exchange]
       (with-open [exchange exchange]
-        (let [[status body] (client-reply broker origin exchange)
-              bytes (integrity/utf8 (json/write-json body))
-              headers (.getResponseHeaders exchange)]
-          (.set headers "Content-Type" "application/json; charset=utf-8")
-          (.set headers "Cache-Control" "no-store")
-          (.set headers "X-Content-Type-Options" "nosniff")
+        (let [[status headers body]
+              (or (when (:enrollment broker)
+                    (enrollment-page origin (.getFirst (.getRequestHeaders exchange) "Host")
+                                     (.getRequestMethod exchange) (.getRawPath (.getRequestURI exchange))))
+                  (let [[status body] (client-reply broker origin exchange)]
+                    [status {"Content-Type" "application/json; charset=utf-8" "Cache-Control" "no-store"
+                             "X-Content-Type-Options" "nosniff"} (json/write-json body)]))
+              bytes (integrity/utf8 body)
+              out (.getResponseHeaders exchange)]
+          (doseq [[k v] headers] (.set out k v))
           (.sendResponseHeaders exchange status (alength bytes))
           (.write (.getResponseBody exchange) bytes))))))
 
@@ -160,8 +176,6 @@
       (let [listener (bind! socket cleanup)
             _ (set-socket-mode! socket socket-group)
             _ (when socket-agent-acl? (allow-agent! socket agent-user))
-            admin-listener (when admin-socket (bind! admin-socket cleanup))
-            _ (when admin-socket (set-socket-mode! admin-socket nil))
             http (HttpServer/create (InetSocketAddress. (InetAddress/getByName "127.0.0.1") (int client-port)) 16)
             _ (swap! cleanup conj #(.stop http 0))
             workers (Executors/newVirtualThreadPerTaskExecutor)
@@ -171,7 +185,9 @@
         (.createContext http "/" (client-handler broker approval-origin))
         (.setExecutor http workers)
         (.start http)
-        (let [acceptors (cond-> [(Thread/startVirtualThread #(socket-loop! listener agent-user (partial api/agent broker) workers timer))]
+        (let [admin-listener (when admin-socket (bind! admin-socket cleanup))
+              _ (when admin-socket (set-socket-mode! admin-socket nil))
+              acceptors (cond-> [(Thread/startVirtualThread #(socket-loop! listener agent-user (partial api/agent broker) workers timer))]
                           admin-listener (conj (Thread/startVirtualThread
                                                  #(socket-loop! admin-listener "root" (partial admin-reply broker) workers timer))))]
           (->Daemon broker (remove nil? [listener admin-listener]) (remove nil? [socket admin-socket])

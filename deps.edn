@@ -1,4 +1,4 @@
-{:paths ["src"]
+{:paths ["src" "resources"]
  :deps {org.clojure/clojure {:mvn/version "1.12.5"}
         com.cleancoders.c3kit/apron {:mvn/version "3.2.1"}
         com.yubico/webauthn-server-core {:mvn/version "2.10.1"}

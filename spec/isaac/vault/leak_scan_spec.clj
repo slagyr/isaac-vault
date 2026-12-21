@@ -14,3 +14,8 @@
                                    "fixture-token"
                                    ["isaac --quiet OP_SERVICE_ACCOUNT_TOKEN=fixture-token HOME=/unused"
                                     "helper OTHER=prefix-fixture-token MORE=value"]))))
+
+(describe "Reachable location reports"
+  (it "names every environment entry with a matching value even within the same process"
+    (should= ["env FIRST" "env SECOND"]
+             (sut/environment-hits "fixture-token" "" ["isaac FIRST=fixture-token SECOND=fixture-token"]))))

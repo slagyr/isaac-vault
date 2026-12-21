@@ -52,12 +52,13 @@
 
 (defn cleanup! [] (when-let [b (g/get :setup-broker)] (.close b)))
 
-(defn- install! [{:keys [broker-user witness-user approval-origin] :as settings} code]
-  (doseq [user [broker-user witness-user]] (g/assoc-in! [:fake :users user] {:shell "/usr/bin/false"}))
-  (doseq [job (deploy/jobs settings BASE ["/test/vault"])] (g/assoc-in! [:fake :jobs (get job "Label")] job))
-  (let [layout (deploy/layout settings BASE)]
-    (g/assoc-in! [:fake :files (:checkpoints PATHS)] (get-in layout [:files (:checkpoints PATHS)])))
-  (start-ceremony! approval-origin {:code-hash (integrity/hash-edn code) :expires Long/MAX_VALUE}))
+(defn- install! [{:keys [approval-origin] :as settings} code]
+  (let [{:keys [files users]} (deploy/layout settings BASE)
+        config (deploy/broker-config settings BASE code (System/currentTimeMillis))]
+    (doseq [{:keys [name shell]} users] (g/assoc-in! [:fake :users name] {:shell shell}))
+    (doseq [job (deploy/jobs settings BASE ["/test/vault"])] (g/assoc-in! [:fake :jobs (get job "Label")] job))
+    (g/assoc-in! [:fake :files (:checkpoints PATHS)] (get files (:checkpoints PATHS)))
+    (start-ceremony! approval-origin (:enrollment config))))
 
 (defn run-as! [user]
   (g/assoc! :before-host (g/get :fake))

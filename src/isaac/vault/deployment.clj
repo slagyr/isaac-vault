@@ -1,5 +1,7 @@
 (ns isaac.vault.deployment
-  (:require [clojure.string :as str])
+  (:require [clojure.string :as str]
+            [isaac.vault.enrollment :as enrollment]
+            [isaac.vault.integrity :as integrity])
   (:import (java.net URI)))
 
 (def BROKER "isaac-vault")
@@ -18,7 +20,9 @@
         (paths base)
         private-file (fn [owner] {:owner owner :mode "0600"})
         private-dir (fn [owner] {:owner owner :mode "0700"})]
-    {:directories (array-map base {:owner "root" :mode "0711"}
+    {:users [{:name broker-user :home broker-home :shell "/usr/bin/false"}
+             {:name witness-user :home collector-home :shell "/usr/bin/false"}]
+     :directories (array-map base {:owner "root" :mode "0711"}
                              broker-home (assoc (private-dir broker-user) :acl [(str witness-user " allow search")])
                              socket-dir (assoc (private-dir broker-user) :acl [(str agent-user " allow search")])
                              collector-home (private-dir witness-user))
@@ -27,6 +31,13 @@
              checkpoints (assoc (private-file witness-user) :flags "uappnd")
              broker-errors (private-file broker-user) witness-errors (private-file witness-user)}
      :pipe (assoc (private-file "root") :acl [(str broker-user " allow write") (str witness-user " allow read")])}))
+
+(defn broker-config [settings base code now]
+  (let [{:keys [socket admin-socket db token mac-key]} (paths base)]
+    (assoc (select-keys settings [:approval-origin :agent-user :client-port :onepassword :policy :executor-factory])
+           :mac-key-file mac-key :token-file token :db-path db :socket-path socket
+           :socket-agent-acl? true :admin-socket-path admin-socket :credentials []
+           :enrollment {:code-hash (integrity/hash-edn code) :expires (+ now enrollment/LIFETIME_MS)})))
 
 (defn- job [label user args stderr working]
   {"Label" label "UserName" user "RunAtLoad" true "ProgramArguments" args "StandardErrorPath" stderr
@@ -44,20 +55,36 @@
      (assoc (job CHECKER witness-user (into launcher ["witness" "check" base]) witness-errors collector-home)
             "StartInterval" 60 "StandardOutPath" "/dev/null")]))
 
+(defn- target-port [target]
+  (when (string? target)
+    (some-> (re-find #":([0-9]+)(?:[/?#]|$)" target) second parse-long)))
+
+(defn- separate-targets? [state port]
+  (and (not-any? #(= port (target-port (get % "TCPForward"))) (vals (get state "TCP")))
+       (not-any? #(= port (target-port (get % "Proxy")))
+                 (mapcat #(vals (get % "Handlers")) (vals (get state "Web"))))))
+
 (defn tailnet-only? [state origin loopback-port]
   (let [uri (URI. origin)
         authority (.getAuthority uri)
         port (str (.getPort uri))
         expected (str "http://127.0.0.1:" loopback-port)
-        matching-port? (fn [s] (and (string? s) (str/ends-with? s (str ":" port))))]
+        matching-port? (fn [s] (= (.getPort uri) (target-port s)))
+        overlays (concat (vals (get state "Foreground")) (vals (get state "Services")))
+        funnel-safe? (fn [config]
+                       (or (not (contains? config "AllowFunnel"))
+                           (let [funnel (get config "AllowFunnel")]
+                             (and (map? funnel) (every? boolean? (vals funnel))
+                                  (not-any? (fn [[k v]] (and (matching-port? k) v)) funnel)))))]
     (and (map? state)
          (= {"HTTPS" true} (get-in state ["TCP" port]))
          (= [authority] (filterv matching-port? (keys (get state "Web"))))
          (= {"/" {"Proxy" expected}} (get-in state ["Web" authority "Handlers"]))
-         (or (not (contains? state "AllowFunnel"))
-             (let [funnel (get state "AllowFunnel")]
-               (and (map? funnel) (every? boolean? (vals funnel))
-                    (not-any? (fn [[k v]] (and (matching-port? k) v)) funnel)))))))
+         (funnel-safe? state)
+         (separate-targets? (update state "Web" dissoc authority) loopback-port)
+         (every? #(and (map? %) (not (contains? (get % "TCP") port))
+                       (not-any? matching-port? (keys (get % "Web")))
+                       (funnel-safe? %) (separate-targets? % loopback-port)) overlays))))
 
 (defn- xml-escape [s]
   (str/escape s {\< "&lt;" \> "&gt;" \& "&amp;" \" "&quot;" \' "&apos;"}))

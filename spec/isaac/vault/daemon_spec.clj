@@ -132,3 +132,23 @@
         (when-not (= "root" (System/getProperty "user.name"))
           (should-throw Exception
             (agent-call (.resolveSibling socket "admin") "{\"op\":\"revoke-key\",\"id\":\"stella\"}")))))))
+
+(describe "First-passkey page"
+  (it "serves a no-store, unframeable setup page only on the configured authority"
+    (with-daemon {:enrollment {:code-hash (integrity/hash-edn "fixture-enrollment") :expires Long/MAX_VALUE}}
+      (fn [{:keys [client-address]} _]
+        (let [request (-> (HttpRequest/newBuilder (URI. (str "http://127.0.0.1:" (.getPort client-address) "/enroll")))
+                          (.timeout (Duration/ofSeconds 3)) .build)]
+          (with-open [client (HttpClient/newHttpClient)]
+            (should= 404 (.statusCode (.send client request (HttpResponse$BodyHandlers/ofString)))))))))
+
+  (it "offers local registration JavaScript without placing the code in a URL or sending it to another origin"
+    (let [[status headers html] (sut/enrollment-page ORIGIN "approval.example:8443" "GET" "/enroll")
+          [script-status _ script] (sut/enrollment-page ORIGIN "approval.example:8443" "GET" "/enroll.js")]
+      (should= 200 status)
+      (should= "no-store" (get headers "Cache-Control"))
+      (should-contain "frame-ancestors 'none'" (get headers "Content-Security-Policy"))
+      (should-contain "/enroll.js" html)
+      (should= 200 script-status)
+      (should-contain "navigator.credentials.create" script)
+      (should-contain "fetch(path" script))))
