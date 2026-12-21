@@ -33,7 +33,10 @@
                    (str "CREATE TABLE IF NOT EXISTS grants (id TEXT PRIMARY KEY, action TEXT NOT NULL, "
                         "site TEXT NOT NULL, state TEXT NOT NULL, body TEXT, tag TEXT)")
                    "CREATE INDEX IF NOT EXISTS grants_by_action ON grants(action,site,state)"
-                   "CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY, body TEXT NOT NULL, digest TEXT NOT NULL)"]]
+                   "CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY, body TEXT NOT NULL, digest TEXT NOT NULL)"
+                   (str "CREATE TABLE IF NOT EXISTS approver (slot INTEGER PRIMARY KEY CHECK (slot = 1), "
+                        "id TEXT NOT NULL, label TEXT NOT NULL, handle TEXT NOT NULL, cose TEXT NOT NULL, "
+                        "revoked INTEGER NOT NULL DEFAULT 0)")]]
         (execute! conn [sql]))
       conn
       (catch Exception e (.close conn) (throw e)))))
@@ -99,3 +102,19 @@
                   (and (= seq (:seq checkpoint)) (not= digest (:digest checkpoint))))
             {:ok false :entry expected}
             (recur (inc expected) digest more)))))))
+
+(defn enrolled? [conn]
+  (locking conn (boolean (seq (query conn ["SELECT 1 FROM approver LIMIT 1"])))))
+
+(defn active-keys [conn]
+  (locking conn (query conn ["SELECT id, label, handle AS 'user-handle', cose FROM approver WHERE revoked = 0"])))
+
+(defn enroll-key! [conn {:keys [id label user-handle cose]}]
+  (pos? (execute! conn ["INSERT OR IGNORE INTO approver (slot,id,label,handle,cose) VALUES (1,?,?,?,?)"
+                        id label user-handle cose])))
+
+(defn revoke-key! [conn key-id]
+  (pos? (execute! conn ["UPDATE approver SET revoked = 1 WHERE revoked = 0 AND (id = ? OR label = ?)" key-id key-id])))
+
+(defn audit-checkpoints [conn]
+  (locking conn (query conn ["SELECT seq, digest FROM audit ORDER BY seq"])))

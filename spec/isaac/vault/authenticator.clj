@@ -43,3 +43,25 @@
                                             "clientDataJSON" (integrity/encode client)
                                             "authenticatorData" (integrity/encode data)
                                             "signature" (integrity/encode (.sign sig))}}))))
+
+(defn attestation [{:keys [registration]} options origin]
+  (let [credential (integrity/decode (:id registration))
+        cose (integrity/decode (:cose registration))
+        data (-> (doto (ByteBuffer/allocate (+ 55 (alength credential) (alength cose)))
+                   (.put (integrity/sha256 (integrity/utf8 (.getHost (URI. origin)))))
+                   (.put (byte 69)) ; user present, verified, and attested credential data
+                   (.putInt 0)
+                   (.put (byte-array 16))
+                   (.putShort (short (alength credential)))
+                   (.put credential)
+                   (.put cose))
+                 .array)
+        object (doto (CBORObject/NewMap)
+                 (.Add "fmt" "none")
+                 (.Add "authData" data)
+                 (.Add "attStmt" (CBORObject/NewMap)))
+        json (ObjectMapper.)
+        client (.writeValueAsBytes json {"type" "webauthn.create" "challenge" (get options "challenge") "origin" origin})]
+    (.writeValueAsString json {"id" (:id registration) "type" "public-key" "clientExtensionResults" {}
+                               "response" {"clientDataJSON" (integrity/encode client)
+                                           "attestationObject" (integrity/encode (.EncodeToBytes object))}})))
