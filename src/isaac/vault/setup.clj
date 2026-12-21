@@ -45,4 +45,7 @@
                     (not-any? #{"root"} [agent-user broker-user witness-user])))
           (failure "setup requires three distinct non-root accounts")
           :else (do (preflight! settings) (handoff! host settings)))))
-    (catch Exception _ (failure "vault setup failed; check the installation configuration and permissions"))))
+    (catch Exception e
+      (failure (case (:operator-message (ex-data e))
+                 "approval origin must be its own tailnet-only port" "approval origin must be its own tailnet-only port"
+                 "vault setup failed; check the installation configuration and permissions")))))

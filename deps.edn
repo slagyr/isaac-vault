@@ -21,4 +21,4 @@
   :features {:jvm-opts ["--enable-native-access=ALL-UNNAMED" "-Dslf4j.internal.verbosity=WARN"]
              :extra-paths ["feature-steps"]
              :extra-deps {io.github.slagyr/gherclj {:git/tag "v1.3.0" :git/sha "9c3bb1d"}}
-             :main-opts ["-m" "gherclj.main" "-s" "isaac.vault.features.steps" "-F" "clojure/speclj"]}}}
+             :main-opts ["-m" "gherclj.main" "-s" "isaac.vault.features.*steps" "-F" "clojure/speclj"]}}}

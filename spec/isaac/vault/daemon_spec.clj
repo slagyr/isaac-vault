@@ -23,7 +23,9 @@
                 :policy {} :mac-key (byte-array 32) :vault (constantly nil)
                 :executor {:navigate! (constantly nil) :perform! (constantly nil)}}]
     (try
-      (with-open [daemon (sut/start! (merge config options))] (exercise daemon socket))
+      (with-open [daemon (sut/start! (merge config (cond-> options
+                                                  (= :sibling (:admin-socket-path options))
+                                                  (assoc :admin-socket-path (str (.resolve path "admin"))))))] (exercise daemon socket))
       (finally
         (with-open [entries (Files/list path)]
           (doseq [p (iterator-seq (.iterator entries))] (Files/deleteIfExists p)))
@@ -121,3 +123,12 @@
                   (should= [403 {"status" "refused"}]
                            (send! (str "/approve/" id) ORIGIN (json/read-json assertion)))))))))))
   )
+
+(describe "Administration socket"
+  (it "does not accept a revocation from an unprivileged peer"
+    (with-daemon {:admin-socket-path :sibling}
+      (fn [_ socket]
+        (should (Files/exists (.resolveSibling socket "admin") (make-array java.nio.file.LinkOption 0)))
+        (when-not (= "root" (System/getProperty "user.name"))
+          (should-throw Exception
+            (agent-call (.resolveSibling socket "admin") "{\"op\":\"revoke-key\",\"id\":\"stella\"}")))))))

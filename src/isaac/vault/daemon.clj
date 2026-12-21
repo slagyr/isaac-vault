@@ -1,6 +1,8 @@
 (ns isaac.vault.daemon
-  (:require [isaac.vault.api :as api]
+  (:require [isaac.vault.admin :as admin]
+            [isaac.vault.api :as api]
             [isaac.vault.broker :as broker]
+            [isaac.vault.enrollment :as enrollment]
             [isaac.vault.integrity :as integrity]
             [isaac.vault.json :as json])
   (:import (com.sun.net.httpserver HttpExchange HttpHandler HttpServer)
@@ -53,15 +55,23 @@
           (or (= -1 b) (zero? remaining)) nil
           :else (do (.write out b) (recur (dec remaining))))))))
 
-(defn- serve-agent! [channel agent-user broker timer]
-  (when (same-user? channel agent-user)
+(defn- serve-peer! [channel user handler timer]
+  (when (same-user? channel user)
     (let [expiry (.schedule timer ^Runnable #(.close ^SocketChannel channel) READ_TIMEOUT_SECONDS TimeUnit/SECONDS)
           in (java.io.BufferedInputStream. (Channels/newInputStream channel))
           message (try (read-frame in) (catch Exception _ nil) (finally (.cancel expiry false)))
-          response (if (nil? message) api/INVALID (api/agent broker message))]
+          response (if (nil? message) api/INVALID (handler message))]
       (.write (Channels/newOutputStream channel) (integrity/utf8 (str (json/write-json response) "\n"))))))
 
-(defn- socket-loop! [^ServerSocketChannel listener agent-user broker workers timer]
+(defn- admin-reply [broker message]
+  (try
+    (let [{:strs [op id] :as body} (json/read-json message)]
+      (if (and (= #{"op" "id"} (set (keys body))) (= "revoke-key" op) (admin/key-id? id))
+        {:ok (boolean (enrollment/revoke! (:conn broker) (:witness! broker) id))}
+        api/INVALID))
+    (catch Exception _ api/UNAVAILABLE)))
+
+(defn- socket-loop! [^ServerSocketChannel listener user handler workers timer]
   (let [slots (Semaphore. MAX_AGENT_CONNECTIONS)]
     (while (.isOpen listener)
       (when-let [channel (try (.accept listener) (catch java.nio.channels.AsynchronousCloseException _ nil))]
@@ -71,7 +81,7 @@
             (.execute workers
                       (fn []
                         (try
-                          (with-open [peer channel] (serve-agent! peer agent-user broker timer))
+                          (with-open [peer channel] (serve-peer! peer user handler timer))
                           (catch Exception _ nil)
                           (finally (.release slots)))))
             (catch RejectedExecutionException _ (.close channel) (.release slots))))))))
@@ -102,20 +112,20 @@
           (.sendResponseHeaders exchange status (alength bytes))
           (.write (.getResponseBody exchange) bytes))))))
 
-(defrecord Daemon [broker listener socket http client-address workers timer acceptor closed?]
+(defrecord Daemon [broker listeners sockets http client-address workers timer acceptors closed?]
   Closeable
   (close [_]
     (when (compare-and-set! closed? false true)
       (try
-        (.close ^ServerSocketChannel listener)
+        (doseq [listener listeners] (.close ^ServerSocketChannel listener))
         (.stop ^HttpServer http 0)
         (.shutdownNow workers)
         (.shutdownNow timer)
-        (.join ^Thread acceptor 1000)
+        (doseq [acceptor acceptors] (.join ^Thread acceptor 1000))
         (.awaitTermination workers 5 TimeUnit/SECONDS)
         (finally
           (try (.close ^Closeable broker)
-               (finally (Files/deleteIfExists socket))))))))
+               (finally (doseq [socket sockets] (Files/deleteIfExists socket)))))))))
 
 (defn- set-socket-mode! [socket group]
   (when group
@@ -124,33 +134,48 @@
                  (.lookupPrincipalByGroupName lookup group))))
   (Files/setPosixFilePermissions socket (PosixFilePermissions/fromString (if group "rw-rw----" "rw-------"))))
 
+(defn- bind! [socket cleanup]
+  (let [listener (ServerSocketChannel/open StandardProtocolFamily/UNIX)]
+    (swap! cleanup conj #(.close listener))
+    (.bind listener (UnixDomainSocketAddress/of socket))
+    (swap! cleanup conj #(Files/deleteIfExists socket))
+    listener))
+
+(defn- allow-agent! [socket user]
+  (let [p (.start (doto (ProcessBuilder. ^java.util.List ["/bin/chmod" "+a" (str "user:" user " allow write") (str socket)])
+                    (.redirectError java.lang.ProcessBuilder$Redirect/DISCARD)
+                    (.redirectOutput java.lang.ProcessBuilder$Redirect/DISCARD)))]
+    (when-not (zero? (.waitFor p)) (throw (ex-info "could not set socket ACL" {})))))
+
 (defn start!
-  "Starts the broker on a configured Unix socket and a loopback HTTP listener behind a TLS relay.
-   The socket parent must be broker-owned and must not be writable by other users."
-  [{:keys [socket-path socket-group agent-user client-port approval-origin] :as config}]
+  "Starts a peer-checked Unix socket and a loopback HTTP listener behind a TLS relay."
+  [{:keys [socket-path socket-group socket-agent-acl? admin-socket-path agent-user client-port approval-origin] :as config}]
   (when-not (and (string? agent-user) (not-empty agent-user) (int? client-port) (<= 0 client-port 65535))
     (throw (ex-info "invalid listener configuration" {})))
   (let [socket (socket-path! socket-path)
+        admin-socket (some-> admin-socket-path socket-path!)
         broker (broker/open! (update config :db-path database-path!))
         cleanup (atom [#(.close ^Closeable broker)])]
     (try
-      (let [listener (ServerSocketChannel/open StandardProtocolFamily/UNIX)
-            _ (swap! cleanup conj #(.close listener))
-            _ (.bind listener (UnixDomainSocketAddress/of socket))
-            _ (swap! cleanup conj #(Files/deleteIfExists socket))
+      (let [listener (bind! socket cleanup)
             _ (set-socket-mode! socket socket-group)
+            _ (when socket-agent-acl? (allow-agent! socket agent-user))
+            admin-listener (when admin-socket (bind! admin-socket cleanup))
+            _ (when admin-socket (set-socket-mode! admin-socket nil))
             http (HttpServer/create (InetSocketAddress. (InetAddress/getByName "127.0.0.1") (int client-port)) 16)
             _ (swap! cleanup conj #(.stop http 0))
             workers (Executors/newVirtualThreadPerTaskExecutor)
             _ (swap! cleanup conj #(.shutdownNow workers))
             timer (doto (java.util.concurrent.ScheduledThreadPoolExecutor. 1) (.setRemoveOnCancelPolicy true))
-            _ (swap! cleanup conj #(.shutdownNow timer))
-            acceptor (Thread/ofVirtual)]
+            _ (swap! cleanup conj #(.shutdownNow timer))]
         (.createContext http "/" (client-handler broker approval-origin))
         (.setExecutor http workers)
         (.start http)
-        (->Daemon broker listener socket http (.getAddress http) workers timer
-                  (.start acceptor #(socket-loop! listener agent-user broker workers timer)) (atom false)))
+        (let [acceptors (cond-> [(Thread/startVirtualThread #(socket-loop! listener agent-user (partial api/agent broker) workers timer))]
+                          admin-listener (conj (Thread/startVirtualThread
+                                                 #(socket-loop! admin-listener "root" (partial admin-reply broker) workers timer))))]
+          (->Daemon broker (remove nil? [listener admin-listener]) (remove nil? [socket admin-socket])
+                    http (.getAddress http) workers timer acceptors (atom false))))
       (catch Exception e
         (doseq [f (rseq @cleanup)] (try (f) (catch Exception _ nil)))
         (throw e)))))

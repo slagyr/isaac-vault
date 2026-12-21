@@ -1,6 +1,12 @@
 (ns isaac.vault.witness
-  (:require [isaac.vault.json :as json])
-  (:import (java.io Reader)))
+  (:require [clojure.java.io :as io]
+            [isaac.vault.integrity :as integrity]
+            [isaac.vault.json :as json]
+            [isaac.vault.store :as store])
+  (:import (java.io Reader)
+           (java.nio ByteBuffer)
+           (java.nio.channels FileChannel)
+           (java.nio.file LinkOption OpenOption Path StandardOpenOption)))
 
 (def MAX_LINE 512)
 
@@ -35,3 +41,18 @@
         (do (log! {:level :warn :event :witness/missing-seq :seq expected}) {:ok false :missing expected})
         (or (not= expected (:seq a)) (not= (:digest w) (:digest a))) {:ok false :mismatch expected}
         :else (recur (inc expected) ws as)))))
+
+(defn collect-file! [reader path]
+  (let [options (into-array OpenOption [StandardOpenOption/WRITE StandardOpenOption/APPEND LinkOption/NOFOLLOW_LINKS])]
+    (with-open [out (FileChannel/open (Path/of ^String path (make-array String 0)) options)]
+      (collect! reader (fn [row]
+                         (let [buffer (ByteBuffer/wrap (integrity/utf8
+                                                        (str (json/write-json (assoc row :event "audit/checkpoint")) "\n")))]
+                           (while (.hasRemaining buffer) (.write out buffer))
+                           (.force out false)))))))
+
+(defn check-files! [db path alert!]
+  (with-open [db (store/open-audit! db) reader (io/reader path :encoding "UTF-8")]
+    (let [observed (atom [])]
+      (collect! reader #(swap! observed conj %))
+      (check! @observed (store/audit-checkpoints db) alert!))))
