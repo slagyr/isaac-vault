@@ -20,7 +20,13 @@
 
 (defn read-json [^String s] (->clj (.readValue MAPPER s Object)))
 
-(defn write-json [x] (.writeValueAsString MAPPER x))
+(defn- ->wire [x]
+  (cond
+    (map? x) (into {} (map (fn [[k v]] [(if (keyword? k) (name k) k) (->wire v)])) x)
+    (sequential? x) (mapv ->wire x)
+    :else x))
+
+(defn write-json [x] (.writeValueAsString MAPPER (->wire x)))
 
 (defn read-utf8 [^InputStream in]
   (let [data (.readNBytes in (inc MAX_BODY_BYTES))]

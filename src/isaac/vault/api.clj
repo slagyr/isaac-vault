@@ -1,4 +1,5 @@
 (ns isaac.vault.api
+  (:refer-clojure :exclude [agent])
   (:require [isaac.vault.broker :as broker]
             [isaac.vault.json :as json]))
 
