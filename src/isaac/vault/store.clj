@@ -1,0 +1,101 @@
+(ns isaac.vault.store
+  (:require [clojure.edn :as edn]
+            [isaac.vault.integrity :as integrity])
+  (:import (java.sql Connection DriverManager PreparedStatement)
+           (org.sqlite SQLiteConfig)))
+
+(defn- prepare ^PreparedStatement [^Connection conn [sql & args]]
+  (let [stmt (.prepareStatement conn sql)]
+    (try
+      (doseq [[i value] (map-indexed vector args)] (.setObject stmt (inc i) value))
+      stmt
+      (catch Exception e (.close stmt) (throw e)))))
+
+(defn execute! [conn statement]
+  (with-open [stmt (prepare conn statement)] (.executeUpdate stmt)))
+
+(defn query [conn statement]
+  (with-open [stmt (prepare conn statement)
+              rs (.executeQuery stmt)]
+    (let [md (.getMetaData rs)
+          columns (mapv #(keyword (.getColumnLabel md %)) (range 1 (inc (.getColumnCount md))))]
+      (loop [rows (transient [])]
+        (if (.next rs)
+          (recur (conj! rows (zipmap columns (map-indexed (fn [i _] (.getObject rs (inc i))) columns))))
+          (persistent! rows))))))
+
+(defn open! ^Connection [path]
+  (let [conn (DriverManager/getConnection (str "jdbc:sqlite:" path))]
+    (try
+      (query conn ["PRAGMA busy_timeout = 5000"])
+      (doseq [sql ["CREATE TABLE IF NOT EXISTS ids (seq INTEGER PRIMARY KEY AUTOINCREMENT)"
+                   "CREATE TABLE IF NOT EXISTS counters (credential TEXT PRIMARY KEY, count INTEGER NOT NULL, tag TEXT)"
+                   (str "CREATE TABLE IF NOT EXISTS grants (id TEXT PRIMARY KEY, action TEXT NOT NULL, "
+                        "site TEXT NOT NULL, state TEXT NOT NULL, body TEXT, tag TEXT)")
+                   "CREATE INDEX IF NOT EXISTS grants_by_action ON grants(action,site,state)"
+                   "CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY, body TEXT NOT NULL, digest TEXT NOT NULL)"]]
+        (execute! conn [sql]))
+      conn
+      (catch Exception e (.close conn) (throw e)))))
+
+(defn open-audit! ^Connection [path]
+  (let [config (doto (SQLiteConfig.) (.setReadOnly true))]
+    (.createConnection config (str "jdbc:sqlite:" path))))
+
+(defn transaction!
+  ([conn f] (transaction! conn nil f))
+  ([conn witness! f]
+   (locking conn
+     (execute! conn ["BEGIN IMMEDIATE"])
+     (let [[result checkpoints]
+           (try
+             (let [prior (when witness! (:seq (first (query conn ["SELECT MAX(seq) AS seq FROM audit"]))))
+                   result (f conn)
+                   checkpoints (when witness!
+                                 (query conn ["SELECT seq, digest FROM audit WHERE seq > ? ORDER BY seq" (or prior 0)]))]
+               (execute! conn ["COMMIT"])
+               [result checkpoints])
+             (catch Throwable e
+               (try (execute! conn ["ROLLBACK"]) (catch Exception rollback (.addSuppressed e rollback)))
+               (throw e)))]
+       ;; A committed authorization must never be retried because publication failed.
+       (doseq [checkpoint checkpoints]
+         (try (witness! checkpoint)
+              (catch Exception _ (.println System/err "{\"event\":\"audit/publication-failed\"}"))))
+       result))))
+
+(defn next-id! [conn]
+  (execute! conn ["INSERT INTO ids DEFAULT VALUES"])
+  (let [n (:seq (first (query conn ["SELECT last_insert_rowid() AS seq"])))]
+    (execute! conn ["DELETE FROM ids WHERE seq = ?" n])
+    (str "req-" n)))
+
+(defn audit-head [conn]
+  (locking conn
+    (first (query conn ["SELECT seq, digest FROM audit ORDER BY seq DESC LIMIT 1"]))))
+
+(defn audit! [conn event]
+  (let [{:keys [seq digest]} (audit-head conn)
+        n (inc (or seq 0))
+        body (integrity/encode-edn (into (sorted-map) event))
+        next-digest (integrity/hash-edn ["audit/v1" n digest body])]
+    (execute! conn ["INSERT INTO audit (seq, body, digest) VALUES (?, ?, ?)" n body next-digest])
+    {:seq n :digest next-digest}))
+
+(defn audit-events [conn]
+  (locking conn
+    (mapv (comp edn/read-string :body) (query conn ["SELECT body FROM audit ORDER BY seq"]))))
+
+(defn verify-audit
+  "Verify the local chain and, if supplied, a previously witnessed head from outside this database."
+  [conn checkpoint]
+  (locking conn
+    (loop [expected 1 prior nil [row & more] (query conn ["SELECT seq, body, digest FROM audit ORDER BY seq"])]
+      (if (nil? row)
+        (if (and checkpoint (<= expected (:seq checkpoint))) {:ok false :entry expected} {:ok true})
+        (let [{:keys [seq body digest]} row]
+          (if (or (not= expected seq)
+                  (not= digest (integrity/hash-edn ["audit/v1" seq prior body]))
+                  (and (= seq (:seq checkpoint)) (not= digest (:digest checkpoint))))
+            {:ok false :entry expected}
+            (recur (inc expected) digest more)))))))

@@ -1,0 +1,36 @@
+(ns isaac.vault.broker-spec
+  (:require [isaac.vault.authenticator :as auth]
+            [isaac.vault.broker :as sut]
+            [speclj.core :refer :all])
+  (:import (java.time Instant)))
+
+(def ORIGIN "https://approval.example:8443")
+(def POLICY {["login" "orchard"] {:tier :lease :lease-seconds 60 :ref "fruits" :pin "https://orchard.example"}})
+
+(describe "Broker request lifecycle"
+  (with clock (atom (Instant/parse "2026-12-21T12:00:00Z")))
+  (with phone (auth/create "stella"))
+  (with options {:db-path ":memory:" :approval-origin ORIGIN :credentials [(:registration @phone)]
+                 :clock #(deref @clock) :mac-key (byte-array 32) :policy POLICY
+                 :vault {"fruits" {:password "fixture"}}
+                 :executor {:navigate! (fn [pin _] {:origin pin}) :perform! (fn [& _] true)}})
+
+  (it "expires exactly five minutes after creation"
+    (with-open [broker (sut/open! @options)]
+      (let [{:keys [id]} (sut/request! broker "login" {:site "orchard"})]
+        (swap! @clock #(.plusSeconds % 300))
+        (should= {:status "expired"} (sut/status broker id))
+        (should= [] (sut/pending broker)))))
+
+  (it "allows a denial without granting secret access"
+    (with-open [broker (sut/open! @options)]
+      (let [{:keys [id]} (sut/request! broker "login" {:site "orchard"})]
+        (should= "denied" (sut/deny! broker id))
+        (should= {:status "denied"} (sut/status broker id))
+        (should= "refused" (sut/approve! broker id "not an assertion")))))
+
+  (it "never authorizes an unconfigured site"
+    (with-open [broker (sut/open! @options)]
+      (should= {:error "unknown site"} (sut/request! broker "login" {:site "other"}))
+      (should= [] (sut/pending broker))))
+  )

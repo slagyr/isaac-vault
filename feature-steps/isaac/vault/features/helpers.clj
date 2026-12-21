@@ -1,0 +1,153 @@
+(ns isaac.vault.features.helpers
+  (:require [clojure.string :as str]
+            [gherclj.core :as g]
+            [isaac.vault.approval :as approval]
+            [isaac.vault.authenticator :as auth]
+            [isaac.vault.broker :as broker]
+            [isaac.vault.store :as store])
+  (:import (java.nio.file Files Path)
+           (java.nio.file.attribute FileAttribute)
+           (java.time Instant)
+           (java.util.concurrent Callable CountDownLatch Executors TimeUnit)))
+
+(defn clock! [instant]
+  (if-let [clock (g/get :clock)]
+    (reset! clock (Instant/parse instant))
+    (g/assoc! :clock (atom (Instant/parse instant)))))
+
+(defn origin! [origin] (g/assoc! :origin origin))
+
+(defn- kv [{:keys [headers rows]}]
+  (into {} (map (fn [[k v]] [(keyword k) v])) (cons headers rows)))
+
+(defn- records [{:keys [headers rows]}]
+  (mapv #(zipmap (map keyword headers) %) rows))
+
+(defn vault! [table]
+  (g/assoc! :vault (into {} (map (juxt :ref #(dissoc % :ref))) (records table))))
+
+(defn policy! [table]
+  (g/assoc! :policy
+            (into {} (for [{:keys [action site tier lease]} (records table)]
+                       [[action site]
+                        (cond-> {:tier (keyword tier) :pin (g/get-in [:vault site :origin]) :ref site}
+                          (not-empty lease) (assoc :lease-seconds (* 60 (parse-long (str/replace lease #"m$" "")))))]))))
+
+(defn register! [label] (g/assoc-in! [:keys label] (auth/create label)))
+
+(defn- browser [redirects fills]
+  {:navigate! (fn [pin _] {:origin (get @redirects pin pin)})
+   :perform! (fn [{:keys [origin]} {:keys [action]} {:keys [username]}]
+               (swap! fills conj {:action action :origin origin :username username}))})
+
+(defn start! []
+  (when-not (g/get :options)
+    (let [working (Files/createTempDirectory "vault-feature-" (make-array FileAttribute 0))
+          clock (g/get :clock)
+          redirects (atom {}) fills (atom []) seqno (atom 0)]
+      (g/assoc! :working working :redirects redirects :fills fills
+                :options {:db-path (str (.resolve working "state.db"))
+                          :clock #(deref clock) :approval-origin (g/get :origin)
+                          :credentials (mapv :registration (vals (g/get :keys)))
+                          :policy (g/get :policy) :vault (g/get :vault)
+                          :mac-key (byte-array 32) :executor (browser redirects fills)
+                          :issue-handle! #(str "s-" (swap! seqno inc))})))
+  (g/assoc! :broker (broker/open! (g/get :options))))
+
+(defn stop! []
+  (when-let [b (g/get :broker)] (.close b) (g/dissoc! :broker)))
+
+(defn restart! [] (stop!) (start!))
+
+(defn clean! []
+  (stop!)
+  (when-let [^Path path (g/get :working)]
+    (with-open [paths (Files/walk path (make-array java.nio.file.FileVisitOption 0))]
+      (doseq [p (reverse (iterator-seq (.iterator paths)))] (Files/deleteIfExists p)))))
+
+(defn- intent [table]
+  (let [{:keys [action max] :as intent} (kv table)]
+    [action (cond-> (dissoc intent :action) max (assoc :max (parse-long max)))]))
+
+(defn- record-agent! [response]
+  (g/update! :agent-history (fnil conj []) response)
+  response)
+
+(defn request! [table]
+  (let [[action params] (intent table)]
+    (g/assoc! :agent (record-agent! (broker/request! (g/get :broker) action params)))))
+
+(defn- test-proof [label id change]
+  (let [row (get @(:requests (g/get :broker)) id)
+        key (or (g/get-in [:keys label]) (auth/create label))]
+    (auth/assertion key (approval/challenge (merge row (dissoc change :client-origin)))
+                    (or (:client-origin change) (g/get :origin)))))
+
+(defn- submit! [id proof]
+  (g/assoc! :client (broker/approve! (g/get :broker) id proof)))
+
+(defn- approve-changed! [label id change]
+  (let [proof (test-proof label id change)]
+    (g/assoc-in! [:proofs id] proof)
+    (submit! id proof)))
+
+(defn approve! [label id] (approve-changed! label id {}))
+
+(defn approve-intent! [label id table]
+  (let [[action params] (intent table)]
+    (approve-changed! label id {:action action :params params})))
+
+(defn approve-origin! [label id origin] (approve-changed! label id {:client-origin origin}))
+
+(defn replay! [id other-id] (submit! other-id (g/get-in [:proofs id])))
+
+(defn approve-concurrently! [label id]
+  (let [b (g/get :broker) proof (test-proof label id {})
+        start (CountDownLatch. 1) ready (CountDownLatch. 2)
+        worker (fn [] (.countDown ready) (.await start) (broker/approve! b id proof))]
+    (with-open [pool (Executors/newFixedThreadPool 2)]
+      (let [calls (mapv (fn [_] (.submit pool ^Callable worker)) (range 2))]
+        (try
+          (when-not (.await ready 3 TimeUnit/SECONDS) (throw (ex-info "approval workers not ready" {})))
+          (finally (.countDown start)))
+        (doseq [call calls] (.get call 3 TimeUnit/SECONDS))))))
+
+(defn redirect! [source destination] (swap! (g/get :redirects) assoc source destination))
+(defn pending! [] (g/assoc! :client (broker/pending (g/get :broker))))
+(defn revoke! [id] (broker/revoke-grant! (g/get :broker) id))
+
+(defn outside-row! [table]
+  (let [{:keys [action site tier expires_at]} (first (records table))]
+    (store/execute! (:conn (g/get :broker)) ["INSERT INTO grants VALUES (?,?,?,?,?,?)"
+                                           "external" action site "active" (pr-str {:tier tier :expires-at expires_at}) nil])))
+
+(defn edit-audit! [entry table]
+  (let [conn (:conn (g/get :broker))
+        event (nth (store/audit-events conn) (dec entry))]
+    (store/execute! conn ["UPDATE audit SET body = ? WHERE seq = ?" (pr-str (merge event (kv table))) entry])))
+
+(defn verify-audit! [] (g/assoc! :verification (store/verify-audit (:conn (g/get :broker)) nil)))
+
+(defn agent-response [table] (g/should= (kv table) (g/get :agent)))
+(defn client-response [expected] (g/should= expected (g/get :client)))
+(defn client-records [table] (g/should= (records table) (g/get :client)))
+(defn status [id table] (g/should= (kv table) (record-agent! (broker/status (g/get :broker) id))))
+(defn not-leaked [s] (g/should-not (str/includes? (pr-str (g/get :agent-history)) s)))
+(defn no-pending [] (g/should= [] (broker/pending (g/get :broker))))
+(defn fills [table] (g/should= (records table) (mapv #(dissoc % :action) @(g/get :fills))))
+(defn no-fills [] (g/should= [] @(g/get :fills)))
+(defn checkouts [n] (g/should= n (count (filter #(= "checkout" (:action %)) @(g/get :fills)))))
+
+(defn- events [] (store/audit-events (:conn (g/get :broker))))
+
+(defn audit-entries [table]
+  (doseq [expected (records table)]
+    (g/should (some (fn [actual]
+                      (= expected (into {} (map (fn [k] [k (str (get actual k))])) (keys expected))))
+                    (events)))))
+
+(defn audit-count [n event]
+  (g/should= n (count (filter #(= event (str (:event %))) (events)))))
+
+(defn audit-verification [table]
+  (g/should= (kv table) (update-vals (g/get :verification) str)))

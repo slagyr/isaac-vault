@@ -34,7 +34,6 @@ Feature: Approval — the agent asks, a registered key approves, the broker acts
     And approver key "stella-phone" is registered
     And the broker is running
 
-  @wip
   Scenario: a request waits for approval and returns no secret
     When the agent requests:
       | action | login  |
@@ -47,7 +46,6 @@ Feature: Approval — the agent asks, a registered key approves, the broker acts
       | event            | id    | action | site   |
       | :request/created | req-1 | login  | amazon |
 
-  @wip
   Scenario: a registered key approves and the broker logs in on the pinned origin
     Given the agent requested:
       | action | login  |
@@ -65,7 +63,6 @@ Feature: Approval — the agent asks, a registered key approves, the broker acts
       | :request/approved | req-1 | stella-phone |
       | :action/executed  | req-1 |              |
 
-  @wip
   Scenario: an unregistered key cannot approve
     Given the agent requested:
       | action | login  |
@@ -79,7 +76,6 @@ Feature: Approval — the agent asks, a registered key approves, the broker acts
       | event            | id    | reason      |
       | :request/refused | req-1 | unknown-key |
 
-  @wip
   Scenario: an assertion signed over swapped params is refused
     Given the agent requested:
       | action | checkout |
@@ -96,7 +92,6 @@ Feature: Approval — the agent asks, a registered key approves, the broker acts
       | event            | id    | reason        |
       | :request/refused | req-1 | bad-challenge |
 
-  @wip
   Scenario: an assertion from another origin on the same host is refused
     Given the agent requested:
       | action | login  |
@@ -109,7 +104,6 @@ Feature: Approval — the agent asks, a registered key approves, the broker acts
       | event            | id    | reason     |
       | :request/refused | req-1 | bad-origin |
 
-  @wip
   Scenario: an assertion replayed onto another request is refused
     Given the agent requested:
       | action | login  |
@@ -124,7 +118,6 @@ Feature: Approval — the agent asks, a registered key approves, the broker acts
     And the status of "req-2" is:
       | status | pending |
 
-  @wip
   Scenario: an approval after the request expired is refused
     Given the agent requested:
       | action | login  |
@@ -135,7 +128,6 @@ Feature: Approval — the agent asks, a registered key approves, the broker acts
     And the status of "req-1" is:
       | status | expired |
 
-  @wip
   Scenario: a redirect to another origin stops the fill
     Given the browser redirects "https://www.amazon.com" to "https://amazon.example-login.net"
     And the agent requested:
@@ -150,7 +142,6 @@ Feature: Approval — the agent asks, a registered key approves, the broker acts
       | event          | id    | reason          |
       | :action/failed | req-1 | origin-mismatch |
 
-  @wip
   Scenario: an unknown action is rejected with a fixed error
     When the agent requests:
       | action | export-all-passwords |
@@ -159,7 +150,6 @@ Feature: Approval — the agent asks, a registered key approves, the broker acts
       | error | unknown action |
     And no request is pending
 
-  @wip
   Scenario: the pending list shows the broker's own summary
     Given the agent requested:
       | action | checkout |
