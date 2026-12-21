@@ -25,4 +25,18 @@
       (sut/transaction! conn #(sut/audit! % {:event :test/finished}))
       (sut/execute! conn ["UPDATE audit SET body = ? WHERE seq = 1" "{}"])
       (should= {:ok false :entry 1} (sut/verify-audit conn nil))))
+
+  (it "ships a checkpoint for each committed entry and never publishes rolled-back entries"
+    (with-open [conn (sut/open! ":memory:")]
+      (let [published (atom [])
+            publish! #(swap! published conj %)]
+        (should-throw IllegalStateException
+                      (sut/transaction! conn publish! (fn [tx]
+                                                        (sut/audit! tx {:event :test/rolled-back})
+                                                        (throw (IllegalStateException.)))))
+        (sut/transaction! conn publish! (fn [tx]
+                                         (sut/audit! tx {:event :test/created})
+                                         (sut/audit! tx {:event :test/finished})))
+        (should= [1 2] (mapv :seq @published))
+        (should= (sut/audit-head conn) (last @published)))))
   )

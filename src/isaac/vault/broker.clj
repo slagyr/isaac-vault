@@ -11,7 +11,7 @@
 
 (def REQUEST_LIFETIME_MS 300000)
 
-(defrecord Broker [conn lock requests clock verifier policy mac-key vault executor issue-handle!]
+(defrecord Broker [conn lock requests clock verifier policy mac-key vault executor issue-handle! witness!]
   Closeable
   (close [_] (locking lock (.close ^Connection conn))))
 
@@ -25,7 +25,7 @@
          false)))
 
 (defn open!
-  [{:keys [db-path approval-origin credentials clock policy mac-key vault executor issue-handle!]
+  [{:keys [db-path approval-origin credentials clock policy mac-key vault executor issue-handle! witness!]
     :or {clock #(Instant/now) issue-handle! #(str "s-" (integrity/nonce))}}]
   (when-not (and (string? db-path) (not-empty db-path)
                  (bytes? mac-key) (= 32 (alength ^bytes mac-key))
@@ -34,7 +34,9 @@
     (throw (ex-info "invalid broker configuration" {})))
   (let [verifier (approval/verifier approval-origin credentials)]
     (->Broker (store/open! db-path) (Object.) (atom {}) clock verifier policy (aclone ^bytes mac-key)
-              vault executor issue-handle!)))
+              vault executor issue-handle! witness!)))
+
+(defn- transaction! [{:keys [conn witness!]} f] (store/transaction! conn witness! f))
 
 (defn- now-ms [broker] (.toEpochMilli ^Instant ((:clock broker))))
 
@@ -64,12 +66,12 @@
 (defn- action-event [{:keys [id action params]} event]
   {:event event :id id :action action :site (:site params)})
 
-(defn- complete! [{:keys [conn requests vault executor issue-handle!]} {:keys [id policy] :as row}]
+(defn- complete! [{:keys [requests vault executor issue-handle!] :as broker} {:keys [id policy] :as row}]
   (let [{:keys [reason] :as result} (execution/run! vault executor issue-handle!
                                                    (merge (select-keys row [:action :params])
                                                           (select-keys policy [:ref :pin])))]
     (try
-      (store/transaction! conn
+      (transaction! broker
         #(store/audit! % (if reason (assoc (action-event row :action/failed) :reason reason)
                              (action-event row :action/executed))))
       (swap! requests assoc id (merge row (dissoc result :reason)))
@@ -78,9 +80,9 @@
         (swap! requests assoc id (assoc row :status "failed" :result "execution failed"))
         "failed"))))
 
-(defn- create! [{:keys [conn requests mac-key verifier lock] :as broker} intent policy]
+(defn- create! [{:keys [requests mac-key verifier lock] :as broker} intent policy]
   (locking lock
-    (let [row (store/transaction! conn
+    (let [row (transaction! broker
                 (fn [tx]
                   (let [now (now-ms broker)
                         row (assoc intent :id (store/next-id! tx) :policy policy :nonce (integrity/nonce)
@@ -120,21 +122,21 @@
           (store/audit! tx (assoc (action-event row :request/approved) :key (:label verified)))
           (assoc row :status "executing"))))))
 
-(defn approve! [{:keys [conn lock requests] :as broker} id proof]
+(defn approve! [{:keys [lock requests] :as broker} id proof]
   (let [execution (locking lock
                     (when-let [row (get @requests id)]
-                      (let [claimed (store/transaction! conn #(authorize! % broker row proof))]
+                      (let [claimed (transaction! broker #(authorize! % broker row proof))]
                         (when claimed (swap! requests assoc id claimed) claimed))))]
     (if execution (do (complete! broker execution) "approved") "refused")))
 
-(defn deny! [{:keys [conn lock requests] :as broker} id]
+(defn deny! [{:keys [lock requests] :as broker} id]
   (locking lock
     (let [row (get @requests id)]
       (if (and (= "pending" (:status row)) (not (expired? (now-ms broker) row)))
-        (do (store/transaction! conn #(store/audit! % (action-event row :request/denied)))
+        (do (transaction! broker #(store/audit! % (action-event row :request/denied)))
             (swap! requests assoc-in [id :status] "denied")
             "denied")
         "refused"))))
 
-(defn revoke-grant! [{:keys [conn mac-key]} id]
-  (store/transaction! conn #(grants/revoke! % mac-key id)))
+(defn revoke-grant! [{:keys [mac-key] :as broker} id]
+  (transaction! broker #(grants/revoke! % mac-key id)))

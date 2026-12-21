@@ -1,7 +1,8 @@
 (ns isaac.vault.store
   (:require [clojure.edn :as edn]
             [isaac.vault.integrity :as integrity])
-  (:import (java.sql Connection DriverManager PreparedStatement ResultSet)))
+  (:import (java.sql Connection DriverManager PreparedStatement)
+           (org.sqlite SQLiteConfig)))
 
 (defn- prepare ^PreparedStatement [^Connection conn [sql & args]]
   (let [stmt (.prepareStatement conn sql)]
@@ -27,8 +28,7 @@
   (let [conn (DriverManager/getConnection (str "jdbc:sqlite:" path))]
     (try
       (query conn ["PRAGMA busy_timeout = 5000"])
-      (doseq [sql [
-                   "CREATE TABLE IF NOT EXISTS ids (seq INTEGER PRIMARY KEY AUTOINCREMENT)"
+      (doseq [sql ["CREATE TABLE IF NOT EXISTS ids (seq INTEGER PRIMARY KEY AUTOINCREMENT)"
                    "CREATE TABLE IF NOT EXISTS counters (credential TEXT PRIMARY KEY, count INTEGER NOT NULL, tag TEXT)"
                    (str "CREATE TABLE IF NOT EXISTS grants (id TEXT PRIMARY KEY, action TEXT NOT NULL, "
                         "site TEXT NOT NULL, state TEXT NOT NULL, body TEXT, tag TEXT)")
@@ -38,16 +38,31 @@
       conn
       (catch Exception e (.close conn) (throw e)))))
 
-(defn transaction! [conn f]
-  (locking conn
-    (execute! conn ["BEGIN IMMEDIATE"])
-    (try
-      (let [result (f conn)]
-        (execute! conn ["COMMIT"])
-        result)
-      (catch Throwable e
-        (execute! conn ["ROLLBACK"])
-        (throw e)))))
+(defn open-audit! ^Connection [path]
+  (let [config (doto (SQLiteConfig.) (.setReadOnly true))]
+    (.createConnection config (str "jdbc:sqlite:" path))))
+
+(defn transaction!
+  ([conn f] (transaction! conn nil f))
+  ([conn witness! f]
+   (locking conn
+     (execute! conn ["BEGIN IMMEDIATE"])
+     (let [[result checkpoints]
+           (try
+             (let [prior (when witness! (:seq (first (query conn ["SELECT MAX(seq) AS seq FROM audit"]))))
+                   result (f conn)
+                   checkpoints (when witness!
+                                 (query conn ["SELECT seq, digest FROM audit WHERE seq > ? ORDER BY seq" (or prior 0)]))]
+               (execute! conn ["COMMIT"])
+               [result checkpoints])
+             (catch Throwable e
+               (try (execute! conn ["ROLLBACK"]) (catch Exception rollback (.addSuppressed e rollback)))
+               (throw e)))]
+       ;; A committed authorization must never be retried because publication failed.
+       (doseq [checkpoint checkpoints]
+         (try (witness! checkpoint)
+              (catch Exception _ (.println System/err "{\"event\":\"audit/publication-failed\"}"))))
+       result))))
 
 (defn next-id! [conn]
   (execute! conn ["INSERT INTO ids DEFAULT VALUES"])

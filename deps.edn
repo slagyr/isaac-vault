@@ -6,7 +6,9 @@
         com.fasterxml.jackson.core/jackson-databind {:mvn/version "2.22.3"}
         org.slf4j/slf4j-nop {:mvn/version "2.0.17"}}
  :aliases
- {:test {:extra-paths ["spec"] :extra-deps {speclj/speclj {:mvn/version "3.14.1"}}}
+ {:broker {:jvm-opts ["--enable-native-access=ALL-UNNAMED" "-Dslf4j.internal.verbosity=WARN"]
+           :main-opts ["-m" "isaac.vault.main"]}
+  :test {:extra-paths ["spec"] :extra-deps {speclj/speclj {:mvn/version "3.14.1"}}}
   :spec {:jvm-opts ["--enable-native-access=ALL-UNNAMED" "-Dslf4j.internal.verbosity=WARN"] :main-opts ["-m" "speclj.main"]}
   :features {:jvm-opts ["--enable-native-access=ALL-UNNAMED" "-Dslf4j.internal.verbosity=WARN"]
              :extra-paths ["feature-steps"]
