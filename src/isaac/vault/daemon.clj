@@ -101,17 +101,20 @@
           (.sendResponseHeaders exchange status (alength bytes))
           (.write (.getResponseBody exchange) bytes))))))
 
-(defrecord Daemon [broker listener socket http client-address workers timer acceptor]
+(defrecord Daemon [broker listener socket http client-address workers timer acceptor closed?]
   Closeable
   (close [_]
-    (.close ^ServerSocketChannel listener)
-    (.stop ^HttpServer http 0)
-    (.shutdownNow workers)
-    (.shutdownNow timer)
-    (.join ^Thread acceptor 1000)
-    (.awaitTermination workers 5 TimeUnit/SECONDS)
-    (.close ^Closeable broker)
-    (Files/deleteIfExists socket)))
+    (when (compare-and-set! closed? false true)
+      (try
+        (.close ^ServerSocketChannel listener)
+        (.stop ^HttpServer http 0)
+        (.shutdownNow workers)
+        (.shutdownNow timer)
+        (.join ^Thread acceptor 1000)
+        (.awaitTermination workers 5 TimeUnit/SECONDS)
+        (finally
+          (try (.close ^Closeable broker)
+               (finally (Files/deleteIfExists socket))))))))
 
 (defn- set-socket-mode! [socket group]
   (when group
@@ -146,7 +149,7 @@
         (.setExecutor http workers)
         (.start http)
         (->Daemon broker listener socket http (.getAddress http) workers timer
-                  (.start acceptor #(socket-loop! listener agent-user broker workers timer))))
+                  (.start acceptor #(socket-loop! listener agent-user broker workers timer)) (atom false)))
       (catch Exception e
         (doseq [f (rseq @cleanup)] (try (f) (catch Exception _ nil)))
         (throw e)))))

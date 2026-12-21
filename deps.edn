@@ -3,8 +3,16 @@
         com.cleancoders.c3kit/apron {:mvn/version "3.2.1"}
         com.yubico/webauthn-server-core {:mvn/version "2.10.1"}
         org.xerial/sqlite-jdbc {:mvn/version "3.53.2.1"}
-        com.fasterxml.jackson.core/jackson-databind {:mvn/version "2.22.3"}
-        org.slf4j/slf4j-nop {:mvn/version "2.0.17"}}
+        ;; Yubico declares ranges for these; pin a tested, coherent runtime.
+        com.fasterxml.jackson.core/jackson-databind {:mvn/version "2.23.1"}
+        com.fasterxml.jackson.dataformat/jackson-dataformat-cbor {:mvn/version "2.23.1"}
+        com.fasterxml.jackson.datatype/jackson-datatype-jdk8 {:mvn/version "2.23.1"}
+        com.fasterxml.jackson.datatype/jackson-datatype-jsr310 {:mvn/version "2.23.1"}
+        com.google.guava/guava {:mvn/version "33.8.0-jre"}
+        com.upokecenter/cbor {:mvn/version "4.5.6"}
+        org.apache.httpcomponents.client5/httpclient5 {:mvn/version "5.7"}
+        org.slf4j/slf4j-api {:mvn/version "2.0.20"}
+        org.slf4j/slf4j-nop {:mvn/version "2.0.20"}}
  :aliases
  {:broker {:jvm-opts ["--enable-native-access=ALL-UNNAMED" "-Dslf4j.internal.verbosity=WARN"]
            :main-opts ["-m" "isaac.vault.main"]}

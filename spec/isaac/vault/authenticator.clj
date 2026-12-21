@@ -1,14 +1,12 @@
 (ns isaac.vault.authenticator
   (:require [isaac.vault.integrity :as integrity])
   (:import (com.fasterxml.jackson.databind ObjectMapper)
-           (com.yubico.webauthn.data ByteArray)
            (com.upokecenter.cbor CBORObject)
            (java.net URI)
            (java.nio ByteBuffer)
            (java.security KeyPair KeyPairGenerator Signature)
            (java.security.interfaces ECPublicKey)
-           (java.security.spec ECGenParameterSpec)
-           (java.util Arrays)))
+           (java.security.spec ECGenParameterSpec)))
 
 (defn- coordinate [n]
   (let [source (.toByteArray n) size (alength source) b (byte-array 32)

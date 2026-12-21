@@ -6,7 +6,7 @@
            (java.net.http HttpClient HttpRequest HttpResponse$BodyHandlers)
            (java.nio.channels Channels SocketChannel)
            (java.nio.file Files)
-           (java.nio.file.attribute FileAttribute PosixFilePermissions)
+           (java.nio.file.attribute FileAttribute)
            (java.time Duration)))
 
 (defn- with-daemon [exercise]
@@ -47,4 +47,13 @@
               (should (.isLoopbackAddress (.getAddress client-address)))
               (should= 200 (.statusCode response))
               (should= [] (json/read-json (.body response)))))))))
+
+  (it "does not unlink a replacement socket path when closed twice"
+    (with-daemon
+      (fn [daemon socket]
+        (.close daemon)
+        (spit (str socket) "replacement")
+        (.close daemon)
+        (should= "replacement" (if (Files/exists socket (make-array java.nio.file.LinkOption 0))
+                                  (slurp (str socket)) :missing)))))
   )

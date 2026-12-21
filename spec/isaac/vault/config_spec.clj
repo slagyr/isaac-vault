@@ -1,6 +1,5 @@
 (ns isaac.vault.config-spec
   (:require [isaac.vault.config :as sut]
-            [isaac.vault.integrity :as integrity]
             [speclj.core :refer :all])
   (:import (java.nio.file Files)
            (java.nio.file.attribute PosixFilePermissions)))
