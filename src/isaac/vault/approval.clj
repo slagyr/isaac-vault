@@ -17,8 +17,9 @@
            (= origin (str "https://" (.getHost uri) (when (pos? (.getPort uri)) (str ":" (.getPort uri)))))))
     (catch Exception _ false)))
 
-(defn challenge [{:keys [id action params nonce expires origin]}]
-  (integrity/hash-edn ["isaac-vault/approval/v1" id action (into (sorted-map) params) nonce expires origin]))
+(defn challenge [{:keys [id action params nonce expires origin policy]}]
+  (integrity/hash-edn ["isaac-vault/approval/v1" id action (into (sorted-map) params) nonce expires origin
+                       (mapv #(get policy %) [:tier :lease-seconds :ref :pin])]))
 
 (defn- bytes-url [s] (ByteArray/fromBase64Url s))
 

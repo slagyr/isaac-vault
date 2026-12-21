@@ -1,0 +1,140 @@
+(ns isaac.vault.broker
+  (:require [isaac.vault.approval :as approval]
+            [isaac.vault.execution :as execution]
+            [isaac.vault.grants :as grants]
+            [isaac.vault.integrity :as integrity]
+            [isaac.vault.request :as request]
+            [isaac.vault.store :as store])
+  (:import (java.io Closeable)
+           (java.sql Connection)
+           (java.time Instant)))
+
+(def REQUEST_LIFETIME_MS 300000)
+
+(defrecord Broker [conn lock requests clock verifier policy mac-key vault executor issue-handle!]
+  Closeable
+  (close [_] (locking lock (.close ^Connection conn))))
+
+(defn- valid-policy? [[[action site] {:keys [tier lease-seconds ref pin]}]]
+  (and (contains? request/ACTIONS action) (request/site? site)
+       (string? ref) (not-empty ref) (approval/https-origin? pin)
+       (case tier
+         :standing (and (= action "login") (nil? lease-seconds))
+         :per-use (nil? lease-seconds)
+         :lease (and (= action "login") (int? lease-seconds) (<= 1 lease-seconds 86400))
+         false)))
+
+(defn open!
+  [{:keys [db-path approval-origin credentials clock policy mac-key vault executor issue-handle!]
+    :or {clock #(Instant/now) issue-handle! #(str "s-" (integrity/nonce))}}]
+  (when-not (and (string? db-path) (not-empty db-path)
+                 (bytes? mac-key) (= 32 (alength ^bytes mac-key))
+                 (ifn? vault) (ifn? (:navigate! executor)) (ifn? (:perform! executor))
+                 (map? policy) (every? valid-policy? policy))
+    (throw (ex-info "invalid broker configuration" {})))
+  (let [verifier (approval/verifier approval-origin credentials)]
+    (->Broker (store/open! db-path) (Object.) (atom {}) clock verifier policy (aclone ^bytes mac-key)
+              vault executor issue-handle!)))
+
+(defn- now-ms [broker] (.toEpochMilli ^Instant ((:clock broker))))
+
+(defn- expired? [now {:keys [expires status]}]
+  (and (= "pending" status) (<= expires now)))
+
+(defn- read-status [now row]
+  (if (expired? now row) {:status "expired"}
+      (if (= "executing" (:status row)) {:status "pending"} (select-keys row [:status :result]))))
+
+(defn status [broker id]
+  (if-let [row (get @(:requests broker) id)] (read-status (now-ms broker) row) {:error "unknown request"}))
+
+(defn pending [broker]
+  (let [now (now-ms broker)]
+    (->> @(:requests broker) vals
+         (filter #(and (= "pending" (:status %)) (not (expired? now %))))
+         (sort-by (juxt :expires :id))
+         (mapv (fn [{:keys [id expires] :as row}]
+                 {:id id :summary (request/summary row) :expires (str (Instant/ofEpochMilli expires))})))))
+
+(defn challenge-options [broker id]
+  (let [row (get @(:requests broker) id)]
+    (when (and (= "pending" (:status row)) (not (expired? (now-ms broker) row)))
+      (approval/options-json (:verifier broker) (approval/challenge row)))))
+
+(defn- action-event [{:keys [id action params]} event]
+  {:event event :id id :action action :site (:site params)})
+
+(defn- complete! [{:keys [conn requests vault executor issue-handle!]} {:keys [id policy] :as row}]
+  (let [{:keys [reason] :as result} (execution/run! vault executor issue-handle!
+                                                   (merge (select-keys row [:action :params])
+                                                          (select-keys policy [:ref :pin])))]
+    (try
+      (store/transaction! conn
+        #(store/audit! % (if reason (assoc (action-event row :action/failed) :reason reason)
+                             (action-event row :action/executed))))
+      (swap! requests assoc id (merge row (dissoc result :reason)))
+      (:status result)
+      (catch Exception _
+        (swap! requests assoc id (assoc row :status "failed" :result "execution failed"))
+        "failed"))))
+
+(defn- create! [{:keys [conn requests mac-key verifier lock] :as broker} intent policy]
+  (locking lock
+    (let [row (store/transaction! conn
+                (fn [tx]
+                  (let [now (now-ms broker)
+                        row (assoc intent :id (store/next-id! tx) :policy policy :nonce (integrity/nonce)
+                                   :origin (:origin verifier) :expires (+ now REQUEST_LIFETIME_MS))]
+                    (store/audit! tx (action-event row :request/created))
+                    (assoc row :status (if (grants/reusable! tx mac-key verifier row now) "executing" "pending")))))]
+      (swap! requests assoc (:id row) row)
+      row)))
+
+(defn request! [broker action params]
+  (let [{:keys [error] :as intent} (request/validate action params)]
+    (if error intent
+        (if-let [policy (get (:policy broker) [action (:site params)])]
+          (let [{:keys [id status] :as row} (create! broker intent policy)]
+            {:id id :status (if (= "executing" status) (complete! broker row) status)})
+          {:error "unknown site"}))))
+
+(defn- refuse! [tx id reason]
+  (store/audit! tx {:event :request/refused :id id :reason reason})
+  nil)
+
+(defn- authorize! [tx {:keys [verifier mac-key] :as broker} {:keys [id status] :as row} proof]
+  (cond
+    (not= "pending" status) (refuse! tx id "not-pending")
+    (expired? (now-ms broker) row) (refuse! tx id "expired")
+    :else
+    (let [verified (approval/verify verifier (approval/challenge row) proof #(grants/prior-count tx mac-key %))
+          now (now-ms broker)]
+      (cond
+        (expired? now row) (refuse! tx id "expired")
+        (:reason verified) (refuse! tx id (:reason verified))
+        :else
+        (do
+          (grants/advance-counter! tx mac-key (:credential verified) (:count verified))
+          (when-not (grants/issue-and-claim! tx mac-key (dissoc row :status) proof verified now)
+            (throw (ex-info "grant already claimed" {})))
+          (store/audit! tx (assoc (action-event row :request/approved) :key (:label verified)))
+          (assoc row :status "executing"))))))
+
+(defn approve! [{:keys [conn lock requests] :as broker} id proof]
+  (let [execution (locking lock
+                    (when-let [row (get @requests id)]
+                      (let [claimed (store/transaction! conn #(authorize! % broker row proof))]
+                        (when claimed (swap! requests assoc id claimed) claimed))))]
+    (if execution (do (complete! broker execution) "approved") "refused")))
+
+(defn deny! [{:keys [conn lock requests] :as broker} id]
+  (locking lock
+    (let [row (get @requests id)]
+      (if (and (= "pending" (:status row)) (not (expired? (now-ms broker) row)))
+        (do (store/transaction! conn #(store/audit! % (action-event row :request/denied)))
+            (swap! requests assoc-in [id :status] "denied")
+            "denied")
+        "refused"))))
+
+(defn revoke-grant! [{:keys [conn mac-key]} id]
+  (store/transaction! conn #(grants/revoke! % mac-key id)))
