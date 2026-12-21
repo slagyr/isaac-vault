@@ -28,7 +28,6 @@ Feature: Grants — approvals the broker remembers, by tier
     And approver key "stella-phone" is registered
     And the broker is running
 
-  @wip
   Scenario: a standing grant approves later requests without asking
     Given the agent requested:
       | action | login   |
@@ -41,7 +40,6 @@ Feature: Grants — approvals the broker remembers, by tier
       | id     | req-2    |
       | status | approved |
 
-  @wip
   Scenario: a lease survives a broker restart
     Given the agent requested:
       | action | login  |
@@ -56,7 +54,6 @@ Feature: Grants — approvals the broker remembers, by tier
       | id     | req-2    |
       | status | approved |
 
-  @wip
   Scenario: a lease ends at its absolute expiry, downtime included
     Given the agent requested:
       | action | login  |
@@ -72,7 +69,6 @@ Feature: Grants — approvals the broker remembers, by tier
       | id     | req-2   |
       | status | pending |
 
-  @wip
   Scenario: a per-use grant is spent by one execution
     Given the agent requested:
       | action | checkout |
@@ -87,7 +83,6 @@ Feature: Grants — approvals the broker remembers, by tier
       | id     | req-2   |
       | status | pending |
 
-  @wip
   Scenario: a per-use approval executes once even when run twice at once
     Given the agent requested:
       | action | checkout |
@@ -97,7 +92,6 @@ Feature: Grants — approvals the broker remembers, by tier
     Then the browser checked out 1 time
     And the audit has 1 entries matching ":action/executed"
 
-  @wip
   Scenario: a grant row the broker did not write is ignored
     Given the grant store has a row written outside the broker:
       | action | site   | tier  | expires_at           |
@@ -112,7 +106,6 @@ Feature: Grants — approvals the broker remembers, by tier
       | event          | reason        |
       | :grant/invalid | bad-signature |
 
-  @wip
   Scenario: a revoked grant no longer approves
     Given the agent requested:
       | action | login   |
@@ -126,7 +119,6 @@ Feature: Grants — approvals the broker remembers, by tier
       | id     | req-2   |
       | status | pending |
 
-  @wip
   Scenario: an edited audit entry breaks the chain
     Given the agent requested:
       | action | login  |
