@@ -1,6 +1,7 @@
 (ns isaac.vault.api
   (:refer-clojure :exclude [agent])
   (:require [isaac.vault.broker :as broker]
+            [isaac.vault.enrollment :as enrollment]
             [isaac.vault.json :as json]))
 
 (def PARAMS {"site" :site "max" :max})
@@ -43,3 +44,17 @@
         (= ["POST" "deny"] [method op]) (client-result (broker/deny! broker id))
         :else [404 {:error "not found"}]))
     (catch Exception _ [503 UNAVAILABLE])))
+
+(def REGISTER_PATHS #{"/register" "/register/options"})
+
+(defn registration [{:keys [enrollment]} method path proof]
+  (let [refused [403 {:status "refused"}]
+        {:strs [code label] :as body} (parse proof)]
+    (if-not (and (= "POST" method) enrollment (map? body))
+      refused
+      (if (= path "/register/options")
+        (if-let [options (when (= #{"code" "label"} (set (keys body))) (enrollment/begin! enrollment code label))]
+          [200 options] refused)
+        (if (and (= #{"code" "proof"} (set (keys body))) (map? (get body "proof"))
+                 (= "registered" (enrollment/finish! enrollment code (json/write-json (get body "proof")))))
+          [200 {:status "registered"}] refused)))))

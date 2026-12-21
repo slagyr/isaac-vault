@@ -79,13 +79,14 @@
 (defn- client-reply [broker approval-origin ^HttpExchange exchange]
   (let [method (.getRequestMethod exchange)
         path (.getRawPath (.getRequestURI exchange))
-        origin (.getFirst (.getRequestHeaders exchange) "Origin")]
-    (if (and origin (not= origin approval-origin))
+        origin (.getFirst (.getRequestHeaders exchange) "Origin")
+        registration? (and (:enrollment broker) (api/REGISTER_PATHS path))]
+    (if (and (or registration? origin) (not= origin approval-origin))
       [403 {:status "refused"}]
       (try
-        (let [proof (when (and (= method "POST") (.startsWith path "/approve/"))
+        (let [proof (when (and (= method "POST") (or registration? (.startsWith path "/approve/")))
                       (json/read-utf8 (.getRequestBody exchange)))]
-          (api/client broker method path proof))
+          (if registration? (api/registration broker method path proof) (api/client broker method path proof)))
         (catch Exception _ [400 api/INVALID])))))
 
 (defn- client-handler [broker origin]
@@ -138,7 +139,7 @@
             _ (.bind listener (UnixDomainSocketAddress/of socket))
             _ (swap! cleanup conj #(Files/deleteIfExists socket))
             _ (set-socket-mode! socket socket-group)
-            http (HttpServer/create (InetSocketAddress. (InetAddress/getLoopbackAddress) (int client-port)) 16)
+            http (HttpServer/create (InetSocketAddress. (InetAddress/getByName "127.0.0.1") (int client-port)) 16)
             _ (swap! cleanup conj #(.stop http 0))
             workers (Executors/newVirtualThreadPerTaskExecutor)
             _ (swap! cleanup conj #(.shutdownNow workers))

@@ -1,7 +1,9 @@
 (ns isaac.vault.daemon-spec
   (:require [isaac.vault.authenticator :as auth]
             [isaac.vault.daemon :as sut]
+            [isaac.vault.integrity :as integrity]
             [isaac.vault.json :as json]
+            [isaac.vault.enrollment :as enrollment]
             [speclj.core :refer :all])
   (:import (java.net URI StandardProtocolFamily UnixDomainSocketAddress)
            (java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers)
@@ -88,4 +90,34 @@
                 (should= #{"status" "result"} (set (keys result)))
                 (should= "approved" (result "status"))
                 (should (re-matches #"logged in to orchard \(session s-[A-Za-z0-9_-]+\)" (result "result"))))))))))
+    (it "enrolls on a separate bootstrap endpoint and refuses the key immediately after revocation"
+    (let [code "fixture-enrollment" phone (auth/create "stella")]
+      (with-daemon {:enrollment {:code-hash (integrity/hash-edn code) :expires Long/MAX_VALUE}
+                    :policy {["login" "orchard"] {:tier :per-use :ref "fruit" :pin "https://orchard.example"}}}
+        (fn [{:keys [broker client-address]} socket]
+          (with-open [client (HttpClient/newHttpClient)]
+            (let [send! (fn [path origin payload]
+                          (let [url (str "http://" (.getHostString client-address) ":" (.getPort client-address) path)
+                                request (cond-> (HttpRequest/newBuilder (URI. url))
+                                          origin (.header "Origin" origin)
+                                          payload (.POST (HttpRequest$BodyPublishers/ofString (json/write-json payload))))
+                                response (.send client (.build request) (HttpResponse$BodyHandlers/ofString))]
+                            [(.statusCode response) (json/read-json (.body response))]))
+                  input {:code code :label "stella"}]
+              (should= 403 (first (send! "/register/options" nil input)))
+              (should= 403 (first (send! "/register/options" "https://approval.example" input)))
+              (let [[status options] (send! "/register/options" ORIGIN input)
+                    proof (auth/attestation phone (get options "publicKey") ORIGIN)]
+                (should= 200 status)
+                (should= [200 {"status" "registered"}]
+                         (send! "/register" ORIGIN {:code code :proof (json/read-json proof)}))
+                (should= 403 (first (send! "/register/options" ORIGIN input)))
+                (let [id (get (agent-call socket (json/write-json {:op "request" :action "login"
+                                                                   :params {:site "orchard"}})) "id")
+                      [_ options] (send! (str "/challenge/" id) nil nil)
+                      assertion (auth/assertion phone (get-in options ["publicKey" "challenge"]) ORIGIN)]
+                  (should= 1 (count (get-in options ["publicKey" "allowCredentials"])))
+                  (should (enrollment/revoke! (:conn broker) "stella"))
+                  (should= [403 {"status" "refused"}]
+                           (send! (str "/approve/" id) ORIGIN (json/read-json assertion)))))))))))
   )
