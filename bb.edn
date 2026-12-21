@@ -1,0 +1,14 @@
+{:tasks
+ {spec {:doc "Run Speclj specs (JVM)"
+        :task (apply shell "clojure" "-M:test:spec" (or (seq *command-line-args*) ["spec"]))}
+  features {:doc "Run gherclj scenarios; use --include-wip while implementing"
+            :task (let [args *command-line-args*]
+                    (apply shell "clojure" "-M:test:features"
+                           (if (some #{"--include-wip"} args)
+                             (remove #{"--include-wip"} args)
+                             (concat ["-t" "~wip"] args))))}
+  secrets {:doc "Scan committed history and the current worktree (redacted)"
+           :task (do (shell "gitleaks git --redact --no-banner .")
+                     (shell "gitleaks dir --redact --no-banner ."))}
+  ci {:depends [secrets spec features]}
+  hooks:install {:task (shell "git config core.hooksPath .githooks")}}}

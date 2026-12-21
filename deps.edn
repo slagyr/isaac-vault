@@ -1,0 +1,13 @@
+{:paths ["src"]
+ :deps {org.clojure/clojure {:mvn/version "1.12.5"}
+        com.cleancoders.c3kit/apron {:mvn/version "3.2.1"}
+        com.yubico/webauthn-server-core {:mvn/version "2.10.1"}
+        org.xerial/sqlite-jdbc {:mvn/version "3.53.2.1"}
+        com.fasterxml.jackson.core/jackson-databind {:mvn/version "2.22.3"}
+        org.slf4j/slf4j-nop {:mvn/version "2.0.17"}}
+ :aliases
+ {:test {:extra-paths ["spec"] :extra-deps {speclj/speclj {:mvn/version "3.14.1"}}}
+  :spec {:main-opts ["-m" "speclj.main"]}
+  :features {:extra-paths ["feature-steps"]
+             :extra-deps {io.github.slagyr/gherclj {:git/tag "v1.3.0" :git/sha "9c3bb1d"}}
+             :main-opts ["-m" "gherclj.main" "-s" "isaac.vault.features.steps" "-F" "clojure/speclj"]}}}
