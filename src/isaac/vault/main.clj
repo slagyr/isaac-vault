@@ -1,8 +1,16 @@
 (ns isaac.vault.main
-  (:require [isaac.vault.config :as config]
+  (:require [clojure.java.io :as io]
+            [isaac.vault.admin :as admin]
+            [isaac.vault.config :as config]
             [isaac.vault.daemon :as daemon]
+            [isaac.vault.deployment :as deployment]
+            [isaac.vault.integrity :as integrity]
             [isaac.vault.json :as json]
-            [isaac.vault.store :as store])
+            [isaac.vault.macos :as macos]
+            [isaac.vault.store :as store]
+            [isaac.vault.witness :as witness])
+  (:import (java.net StandardProtocolFamily UnixDomainSocketAddress)
+           (java.nio.channels Channels SocketChannel))
   (:gen-class))
 
 (defn- emit! [value]
@@ -29,17 +37,49 @@
         (emit! verdict)
         (if (:ok verdict) 0 1)))))
 
+(defn- report! [{:keys [exit lines]}]
+  (binding [*out* *err*] (doseq [line lines] (println line)))
+  exit)
+
+(defn- revoke! [id]
+  (let [socket (:admin-socket (deployment/paths macos/BASE))]
+    (with-open [client (SocketChannel/open StandardProtocolFamily/UNIX)]
+      (.connect client (UnixDomainSocketAddress/of socket))
+      (.write (Channels/newOutputStream client)
+              (integrity/utf8 (str (json/write-json {:op "revoke-key" :id id}) "\n")))
+      (true? (get (json/read-json (json/read-utf8 (Channels/newInputStream client))) "ok")))))
+
+(defn- stderr! [data] (.println System/err (json/write-json data)))
+
+(defn- witness! [[action arg journal]]
+  (case action
+    "collect" (do (with-open [in (io/reader arg :encoding "UTF-8")] (witness/collect-file! in journal)) 0)
+    "check" (let [{:keys [db checkpoints]} (deployment/paths (or arg macos/BASE))
+                   verdict (try (witness/check-files! db checkpoints
+                                  #(stderr! (assoc % :event (subs (str (:event %)) 1))))
+                                (catch Exception _ {:ok false :unavailable true}))]
+               (when (or (:mismatch verdict) (:unavailable verdict))
+                 (stderr! {:level :warn :event "witness/verification-failed"}))
+               (emit! verdict)
+               (if (:ok verdict) 0 1))))
+
 (defn- usage! []
   (binding [*out* *err*]
-    (println "Usage: vault serve CONFIG | vault verify-audit CONFIG [SEQUENCE DIGEST]"))
+    (println "Usage: isaac-vault setup CONFIG | serve CONFIG | revoke-key ID | witness check [BASE] | verify-audit CONFIG [SEQUENCE DIGEST]"))
   2)
 
 (defn -main [& argv]
   (let [[command file sequence digest] argv
         code (try
                (case command
+                 "setup" (if (= 2 (count argv)) (report! (macos/real-setup! file)) (usage!))
+                 "revoke-key" (if (= 2 (count argv))
+                                (report! (admin/revoke-key! {:root? macos/root? :terminal? macos/terminal :revoke! revoke!} file))
+                                (usage!))
                  "serve" (if (= 2 (count argv)) (do (serve! file) 0) (usage!))
                  "verify-audit" (if (#{2 4} (count argv)) (verify! file sequence digest) (usage!))
+                 "witness" (if (or (and (= "check" file) (#{2 3} (count argv)))
+                                   (and (= "collect" file) (= 4 (count argv)))) (witness! (rest argv)) (usage!))
                  (usage!))
                (catch Exception _
                  (binding [*out* *err*] (println "vault operation failed")) 1))]

@@ -1,5 +1,6 @@
 (ns isaac.vault.broker
   (:require [isaac.vault.approval :as approval]
+            [isaac.vault.enrollment :as enrollment]
             [isaac.vault.execution :as execution]
             [isaac.vault.grants :as grants]
             [isaac.vault.integrity :as integrity]
@@ -11,7 +12,7 @@
 
 (def REQUEST_LIFETIME_MS 300000)
 
-(defrecord Broker [conn lock requests clock verifier policy mac-key vault executor issue-handle! witness!]
+(defrecord Broker [conn lock requests clock verifier policy mac-key vault executor issue-handle! witness! enrollment]
   Closeable
   (close [_] (locking lock (.close ^Connection conn))))
 
@@ -25,16 +26,25 @@
          false)))
 
 (defn open!
-  [{:keys [db-path approval-origin credentials clock policy mac-key vault executor issue-handle! witness!]
+  [{:keys [db-path approval-origin credentials clock policy mac-key vault executor issue-handle! witness! enrollment]
     :or {clock #(Instant/now) issue-handle! #(str "s-" (integrity/nonce))}}]
   (when-not (and (string? db-path) (not-empty db-path)
                  (bytes? mac-key) (= 32 (alength ^bytes mac-key))
                  (ifn? vault) (ifn? (:navigate! executor)) (ifn? (:perform! executor))
                  (map? policy) (every? valid-policy? policy))
     (throw (ex-info "invalid broker configuration" {})))
-  (let [verifier (approval/verifier approval-origin credentials)]
-    (->Broker (store/open! db-path) (Object.) (atom {}) clock verifier policy (aclone ^bytes mac-key)
-              vault executor issue-handle! witness!)))
+  (when (and enrollment (seq credentials)) (throw (ex-info "enrollment requires an empty credential config" {})))
+  (let [verifier (approval/verifier approval-origin credentials)
+        conn (store/open! db-path)]
+    (try
+      (->Broker conn (Object.) (atom {}) clock verifier policy (aclone ^bytes mac-key) vault executor issue-handle! witness!
+                (when enrollment
+                  (enrollment/open conn approval-origin enrollment #(.toEpochMilli ^Instant (clock)) witness!
+                                   (fn [tx id count] (grants/advance-counter! tx mac-key id count)))))
+      (catch Exception e (.close conn) (throw e)))))
+
+(defn- current-verifier [{:keys [conn verifier enrollment]}]
+  (if enrollment (approval/verifier (:origin verifier) (store/active-keys conn)) verifier))
 
 (defn- transaction! [{:keys [conn witness!]} f] (store/transaction! conn witness! f))
 
@@ -61,7 +71,7 @@
 (defn challenge-options [broker id]
   (let [row (get @(:requests broker) id)]
     (when (and (= "pending" (:status row)) (not (expired? (now-ms broker) row)))
-      (approval/options-json (:verifier broker) (approval/challenge row)))))
+      (approval/options-json (current-verifier broker) (approval/challenge row)))))
 
 (defn- action-event [{:keys [id action params]} event]
   {:event event :id id :action action :site (:site params)})
@@ -88,7 +98,7 @@
                         row (assoc intent :id (store/next-id! tx) :policy policy :nonce (integrity/nonce)
                                    :origin (:origin verifier) :expires (+ now REQUEST_LIFETIME_MS))]
                     (store/audit! tx (action-event row :request/created))
-                    (assoc row :status (if (grants/reusable! tx mac-key verifier row now) "executing" "pending")))))]
+                    (assoc row :status (if (grants/reusable! tx mac-key (current-verifier broker) row now) "executing" "pending")))))]
       (swap! requests assoc (:id row) row)
       row)))
 
@@ -104,12 +114,12 @@
   (store/audit! tx {:event :request/refused :id id :reason reason})
   nil)
 
-(defn- authorize! [tx {:keys [verifier mac-key] :as broker} {:keys [id status] :as row} proof]
+(defn- authorize! [tx {:keys [mac-key] :as broker} {:keys [id status] :as row} proof]
   (cond
     (not= "pending" status) (refuse! tx id "not-pending")
     (expired? (now-ms broker) row) (refuse! tx id "expired")
     :else
-    (let [verified (approval/verify verifier (approval/challenge row) proof #(grants/prior-count tx mac-key %))
+    (let [verified (approval/verify (current-verifier broker) (approval/challenge row) proof #(grants/prior-count tx mac-key %))
           now (now-ms broker)]
       (cond
         (expired? now row) (refuse! tx id "expired")

@@ -3,6 +3,7 @@
             [gherclj.core :as g]
             [isaac.vault.approval :as approval]
             [isaac.vault.authenticator :as auth]
+            [isaac.vault.features.setup-helpers :as setup-helpers]
             [isaac.vault.broker :as broker]
             [isaac.vault.store :as store])
   (:import (java.nio.file Files Path)
@@ -33,7 +34,11 @@
                         (cond-> {:tier (keyword tier) :pin (g/get-in [:vault site :origin]) :ref site}
                           (not-empty lease) (assoc :lease-seconds (* 60 (parse-long (str/replace lease #"m$" "")))))]))))
 
-(defn register! [label] (g/assoc-in! [:keys label] (auth/create label)))
+(defn register! [label]
+  (cond
+    (g/get :setup-broker) (setup-helpers/registered label)
+    (g/get :fake) (setup-helpers/seed-key! label)
+    :else (g/assoc-in! [:keys label] (auth/create label))))
 
 (defn- browser [redirects fills]
   {:navigate! (fn [pin _] {:origin (get @redirects pin pin)})

@@ -1,4 +1,4 @@
-{:paths ["src"]
+{:paths ["src" "resources"]
  :deps {org.clojure/clojure {:mvn/version "1.12.5"}
         com.cleancoders.c3kit/apron {:mvn/version "3.2.1"}
         com.yubico/webauthn-server-core {:mvn/version "2.10.1"}
@@ -21,4 +21,4 @@
   :features {:jvm-opts ["--enable-native-access=ALL-UNNAMED" "-Dslf4j.internal.verbosity=WARN"]
              :extra-paths ["feature-steps"]
              :extra-deps {io.github.slagyr/gherclj {:git/tag "v1.3.0" :git/sha "9c3bb1d"}}
-             :main-opts ["-m" "gherclj.main" "-s" "isaac.vault.features.steps" "-F" "clojure/speclj"]}}}
+             :main-opts ["-m" "gherclj.main" "-s" "isaac.vault.features.*steps" "-F" "clojure/speclj"]}}}
