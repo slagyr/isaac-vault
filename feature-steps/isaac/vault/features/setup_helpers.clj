@@ -2,19 +2,21 @@
   (:require [clojure.edn :as edn]
             [clojure.string :as str]
             [gherclj.core :as g]
-            [isaac.vault.admin :as admin]
             [isaac.vault.api :as api]
             [isaac.vault.authenticator :as auth]
             [isaac.vault.broker :as broker]
+            [isaac.vault.daemon :as daemon]
             [isaac.vault.deployment :as deploy]
-            [isaac.vault.enrollment :as enrollment]
             [isaac.vault.integrity :as integrity]
             [isaac.vault.json :as json]
             [isaac.vault.leak-scan :as scan]
+            [isaac.vault.main :as cli]
             [isaac.vault.setup :as setup]
             [isaac.vault.store :as store]
             [isaac.vault.witness :as witness])
-  (:import (java.io StringReader)))
+  (:import (java.io StringReader)
+           (java.net URI)
+           (java.time Instant)))
 
 (def BASE "/test/installation")
 (def PATHS (deploy/paths BASE))
@@ -47,10 +49,15 @@
           (keep (fn [[p f]] (when (str/includes? (:content f "") token) p))) (readable-files agent-user))))
 
 (defn- start-ceremony! [origin bootstrap]
-  (g/assoc! :setup-broker
-            (broker/open! {:db-path ":memory:" :approval-origin origin :credentials []
-                           :enrollment bootstrap :policy {} :mac-key (byte-array 32)
-                           :vault (constantly nil) :executor {:navigate! identity :perform! identity}})))
+  (let [clock (atom (Instant/now))]
+    (g/assoc! :setup-clock clock :setup-broker
+              (broker/open! {:db-path ":memory:" :approval-origin origin :credentials []
+                             :clock #(deref clock) :enrollment bootstrap :mac-key (byte-array 32)
+                             :policy {["login" "orchard"] {:tier :per-use :ref "fruit" :pin "https://orchard.example"}}
+                             :vault {"fruit" {:username "stella"}}
+                             :executor {:navigate! (fn [pin _] {:origin pin}) :perform! (constantly true)}}))))
+
+(defn advance-seconds! [n] (swap! (g/get :setup-clock) #(.plusSeconds ^Instant % n)))
 
 (defn cleanup! [] (when-let [b (g/get :setup-broker)] (.close b)))
 
@@ -131,36 +138,69 @@
   (doseq [row rows :let [k (map keyword headers) expected (zipmap k (map edn/read-string row))]]
     (g/should (some #(= expected (select-keys % k)) (g/get :witness-log)))))
 
+(defn- printed-code []
+  (some->> (peek (g/get-in [:fake :terminal-lines]))
+           (re-matches #"One-time passkey registration code: ([A-Za-z0-9_-]+)") second))
+
 (defn with-code! []
   (run-root!)
-  (let [[_ code] (some #(re-matches #"One-time passkey registration code: ([A-Za-z0-9_-]+)" %)
-                      (g/get-in [:fake :terminal-lines]))]
-    (g/assoc! :printed-code code)))
+  (g/assoc! :printed-code (printed-code)))
+
+(defn- client-call [method path payload]
+  (let [origin (g/get-in [:settings :approval-origin])
+        headers {"Host" [(.getAuthority (URI. origin))] "Origin" [origin]}
+        [_ _ body] (daemon/client-response (g/get :setup-broker) origin method path headers
+                                          #(json/write-json payload))]
+    (json/read-json body)))
 
 (defn- register-request! [label code]
-  (let [b (g/get :setup-broker)
-        [_ options] (api/registration b "POST" "/register/options" (json/write-json {:code code :label label}))]
+  (let [options (client-call "POST" "/register/options" {:code code :label label})]
     (if-let [public-key (get options "publicKey")]
-      (let [proof (auth/attestation (auth/create label) public-key (g/get-in [:settings :approval-origin]))
-            [_ response] (api/registration b "POST" "/register" (json/write-json {:code code :proof (json/read-json proof)}))]
-        (:status response))
-      (:status options))))
+      (let [key (auth/create label)
+            proof (auth/attestation key public-key (g/get-in [:settings :approval-origin]))
+            response (client-call "POST" "/register" {:code code :proof (json/read-json proof)})
+            status (get response "status")]
+        (when (= "registered" status)
+          (g/assoc-in! [:setup-keys label] (assoc-in key [:registration :user-handle] (get-in public-key ["user" "id"]))))
+        status)
+      (get options "status"))))
 
 (defn register-code! [label] (g/assoc! :registration (register-request! label (g/get :printed-code))))
 (defn registration [expected] (g/should= expected (g/get :registration)))
 
-(defn seed-key! [label]
-  (start-ceremony! (g/get-in [:settings :approval-origin])
-                   {:code-hash (integrity/hash-edn "seed-code") :expires Long/MAX_VALUE})
-  (g/assoc! :registration (register-request! label "seed-code")))
+(defn- admin-call [op]
+  (daemon/admin-reply (g/get :setup-broker) nil (json/write-json op)))
 
-(defn- active-labels [] (map :label (store/active-keys (:conn (g/get :setup-broker)))))
-(defn registered [label] (g/should (some #{label} (active-labels))))
-(defn not-registered [label] (g/should-not (some #{label} (active-labels))))
+(defn add-key! [user]
+  (let [prior (count (g/get-in [:fake :terminal-lines]))
+        result (cli/admin-command! {:root? #(= "root" user) :terminal? #(g/get-in [:fake :terminal?])
+                                       :terminal-line! #(g/update-in! [:fake :terminal-lines] conj %)
+                                       :issue-code! #(get (admin-call {:op "add-key" :code-hash %}) :status)} ["add-key"])]
+    (g/assoc! :command-result result :printed-code (when (< prior (count (g/get-in [:fake :terminal-lines])))
+                                                     (printed-code)))))
+
+(defn seed-key! [label]
+  (if (g/get :setup-broker)
+    (do (add-key! "root")
+        (register-code! label))
+    (do (start-ceremony! (g/get-in [:settings :approval-origin])
+                         {:code-hash (integrity/hash-edn "seed-code") :expires Long/MAX_VALUE})
+        (g/assoc! :registration (register-request! label "seed-code")))))
+
+(defn not-registered [label]
+  (g/should-not (some #(= label (:label %)) (store/active-keys (:conn (g/get :setup-broker))))))
 
 (defn revoke! [id]
-  (let [b (g/get :setup-broker)]
-    (g/assoc! :command-result (admin/revoke-key! {:root? (constantly true) :terminal? (constantly true)
-                                                 :revoke! #(enrollment/revoke! (:conn b) %)} id))))
+  (let [result (cli/admin-command! {:root? (constantly true) :terminal? (constantly true)
+                                       :revoke! #(:ok (admin-call {:op "revoke-key" :id %}))} ["revoke-key" id])]
+    (g/assoc! :command-result result)))
 
 (defn command-exit [n] (g/should= n (g/get-in [:command-result :exit])))
+
+(defn can-approve [label]
+  (let [intent (api/agent (g/get :setup-broker) (json/write-json {:op "request" :action "login" :params {:site "orchard"}}))
+        id (:id intent)
+        options (client-call "GET" (str "/challenge/" id) nil)
+        proof (auth/assertion (g/get-in [:setup-keys label]) (get-in options ["publicKey" "challenge"])
+                              (g/get-in [:settings :approval-origin]))]
+    (g/should= "approved" (get (client-call "POST" (str "/approve/" id) (json/read-json proof)) "status"))))

@@ -54,7 +54,6 @@
 
 (defn register! [label]
   (cond
-    (g/get :setup-broker) (setup-helpers/registered label)
     (g/get :fake) (setup-helpers/seed-key! label)
     :else (g/assoc-in! [:keys label] (auth/create label))))
 

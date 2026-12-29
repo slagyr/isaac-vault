@@ -51,6 +51,13 @@
 (defn- revoke! [id]
   (true? (get (socket-call! (:admin-socket (deployment/paths macos/BASE)) {:op "revoke-key" :id id}) "ok")))
 
+(defn admin-command! [ops [command id :as argv]]
+  (case command
+    "add-key" (if (= 1 (count argv)) (admin/add-key! ops)
+                  {:exit 1 :lines ["Usage: isaac-vault add-key"]})
+    "revoke-key" (if (= 2 (count argv)) (admin/revoke-key! ops id)
+                     {:exit 1 :lines ["Usage: isaac-vault revoke-key ID"]})))
+
 (defn terminal-command! [ops [command id :as argv]]
   (try
     (case command
@@ -64,6 +71,9 @@
   (let [tty (delay (macos/terminal))
         {:keys [admin-socket terminal-socket]} (deployment/paths macos/BASE)]
     {:root? macos/root? :terminal? #(boolean @tty)
+     :terminal-line! #(doto (.writer ^java.io.Console @tty) (.println ^String %) .flush)
+     :revoke! revoke!
+     :issue-code! #(get (socket-call! admin-socket {:op "add-key" :code-hash %}) "status")
      :read-passphrase! #(.readPassword ^java.io.Console @tty ^String % (object-array 0))
      :pending! #(socket-call! terminal-socket {:op "pending" :id %})
      :approve! (fn [id secret]
@@ -86,7 +96,7 @@
 
 (defn- usage! []
   (binding [*out* *err*]
-    (println "Usage: isaac-vault setup CONFIG | serve CONFIG | revoke-key ID | approve ID | set-passphrase | witness check [BASE] | verify-audit CONFIG [SEQUENCE DIGEST]"))
+    (println "Usage: isaac-vault setup CONFIG | serve CONFIG | add-key | revoke-key ID | approve ID | set-passphrase | witness check [BASE] | verify-audit CONFIG [SEQUENCE DIGEST]"))
   2)
 
 (defn -main [& argv]
@@ -94,9 +104,7 @@
         code (try
                (case command
                  "setup" (if (= 2 (count argv)) (report! (macos/real-setup! file)) (usage!))
-                 "revoke-key" (if (= 2 (count argv))
-                                (report! (admin/revoke-key! {:root? macos/root? :terminal? macos/terminal :revoke! revoke!} file))
-                                (usage!))
+                 ("add-key" "revoke-key") (report! (admin-command! (terminal-ops) argv))
                  ("approve" "set-passphrase") (report! (terminal-command! (terminal-ops) argv))
                  "serve" (if (= 2 (count argv)) (do (serve! file) 0) (usage!))
                  "verify-audit" (if (#{2 4} (count argv)) (verify! file sequence digest) (usage!))

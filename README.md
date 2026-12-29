@@ -75,10 +75,9 @@ path of a root-owned EDN file. Setup takes these values in addition to `:policy`
    install before retrying; setup will not replace existing service accounts,
    launchd files, or vault state.
 4. Open `/enroll` at the exact approval origin in a current browser, enter the
-   terminal-only code and register one passkey within five minutes. Never paste
-   the code into a chat or URL. `sudo isaac-vault revoke-key ID` (credential ID
-   or label) revokes the key from a root terminal. Revocation never reopens
-   first enrollment; a lost key requires an operator-managed recovery.
+   terminal-only code and register the first passkey within five minutes. Never
+   paste the code into a chat or URL. Enroll a backup on a separate device
+   before you need it (see below).
 5. At a root terminal, use `sudo isaac-vault set-passphrase` and enter a
    strong, unique passphrase twice at the masked prompts. The terminal fallback
    stays disabled until this succeeds. The broker stores a salted PBKDF2 verifier
@@ -93,6 +92,25 @@ path of a root-owned EDN file. Setup takes these values in addition to `:policy`
 
 The standalone `isaac-vault setup` is the privileged entry point. Do not run
 this through Isaac's agent process.
+
+### Backup passkey and lost phone
+
+With one active passkey, run `sudo isaac-vault add-key` at the broker host's
+root terminal. On a separate device, open `/enroll` at the exact configured
+approval origin and enter the printed code and a distinct key label. Use the
+code within five minutes, including completing the passkey prompt. It works
+once; running `add-key` again replaces the previous code, and restarting the
+broker discards it. Do not record the terminal session or share the code.
+Either registered passkey can approve on its own. Keep the backup separate
+from the primary and check that it works before relying on it.
+
+If the phone is lost, run `sudo isaac-vault revoke-key ID` at the root
+terminal, using the lost passkey's credential ID or label. The other key
+continues to approve, and you can use `add-key` again to enroll a replacement.
+Two keys can be active at once. Revocation never reopens first enrollment;
+if no active key remains, `add-key` is unavailable and recovery requires an
+operator. If the lost device had access to handed-off site sessions, revoke
+those at the site as well.
 
 ## Approve a request
 
@@ -221,9 +239,11 @@ using real credentials. See [the threat model](THREAT_MODEL.md) for residuals.
   `GET /` and `GET /approval/{id}` serve the waiting list and a pending request
   at the configured approval origin, with the same no-store and frame-blocking
   headers. Expired or resolved requests no longer have an approval page.
-  With setup enrollment enabled, `GET /enroll` serves the local bootstrap page
-  and `POST /register/options` / `POST /register` require the one-time terminal
-  code. Enrollment is never available on the agent socket. Approval and execution are separate:
+  With setup enrollment enabled, `GET /enroll` serves the passkey enrollment
+  page and `POST /register/options` / `POST /register` require the one-time
+  code from setup or `add-key`. Only the peer-checked root admin socket
+  accepts backup code issuance; the agent socket never accepts enrollment
+  operations. Approval and execution are separate:
   an accepted assertion can still produce a failed agent action.
 * **Audit:** collect daemon stdout in an independent append-only sink. Each
   committed event emits a JSON checkpoint with `seq` and `digest`. A

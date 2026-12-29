@@ -14,12 +14,15 @@
 (defgiven "the witness has collected checkpoints {lo:int} through {hi:int}" setup-helpers/collected!)
 (defgiven "the broker audit is at sequence {seqno:int}" setup-helpers/audit-at!)
 (defgiven "setup has run as root and printed a registration code" setup-helpers/with-code!)
+(defgiven "\"isaac-vault add-key\" was run at a terminal as \"{user:string}\"" setup-helpers/add-key!)
+(defgiven "{n:int} seconds have passed" setup-helpers/advance-seconds!)
 (defgiven "key \"{label:string}\" registered with the printed code" setup-helpers/register-code!)
 
 (defwhen "setup is run as \"{user:string}\"" setup-helpers/run-as!)
 (defwhen "setup is run as root" setup-helpers/run-root!)
 (defwhen "the witness is checked" setup-helpers/check-witness!)
 (defwhen "key \"{label:string}\" registers with the printed code" setup-helpers/register-code!)
+(defwhen "\"isaac-vault add-key\" is run at a terminal as \"{user:string}\"" setup-helpers/add-key!)
 (defwhen #"^\"isaac-vault revoke-key ([^\"]+)\" is run at a terminal as root$" setup-helpers/revoke!)
 
 (defthen "the setup exit code is {n:int}" setup-helpers/exit)
@@ -38,3 +41,4 @@
 (defthen "the registration response is \"{expected:string}\"" setup-helpers/registration)
 (defthen "approver key \"{label:string}\" is not registered" setup-helpers/not-registered)
 (defthen "the command exit code is {n:int}" setup-helpers/command-exit)
+(defthen "key \"{label:string}\" can approve a request" setup-helpers/can-approve)

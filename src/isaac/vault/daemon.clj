@@ -67,11 +67,16 @@
           response (if (nil? message) api/INVALID (handler message))]
       (.write (Channels/newOutputStream channel) (integrity/utf8 (str (json/write-json response) "\n"))))))
 
-(defn- admin-reply [broker passphrase-file message]
+(defn admin-reply
+  "Handles requests from the root-only admin socket, after peer verification."
+  [broker passphrase-file message]
   (try
-    (let [{:strs [op id passphrase] :as body} (json/read-json message)
+    (let [{:strs [op id passphrase code-hash] :as body} (json/read-json message)
           fields (set (keys body))]
       (cond
+        (and (= #{"op" "code-hash"} fields) (= "add-key" op))
+        {:status (enrollment/issue-backup! (:enrollment broker) code-hash)}
+
         (and (= #{"op" "id"} fields) (= "revoke-key" op) (admin/key-id? id))
         {:ok (boolean (enrollment/revoke! (:conn broker) (:witness! broker) id))}
 

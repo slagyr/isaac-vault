@@ -180,6 +180,24 @@
           (should-throw Exception
             (agent-call (.resolveSibling socket "admin") "{\"op\":\"revoke-key\",\"id\":\"stella\"}")))))))
 
+(describe "Backup key administration"
+  (it "allows only the root socket peer to request a backup enrollment"
+    (let [msg (json/write-json {:op "add-key" :code-hash (integrity/hash-edn "fixture-backup")})]
+      (with-daemon {:admin-socket-path :sibling
+                    :enrollment {:code-hash (integrity/hash-edn "fixture-enrollment") :expires Long/MAX_VALUE}}
+        (fn [_ socket]
+          (should= {"error" "invalid request"} (agent-call socket msg))
+          (let [admin-path (.resolveSibling socket "admin")]
+            (if (= "root" (System/getProperty "user.name"))
+              (should= {"status" "unavailable"} (agent-call admin-path msg))
+              (should-throw Exception (agent-call admin-path msg))))))))
+
+  (it "does not serve an enrollment code over HTTP"
+    (let [headers {"Host" ["approval.example:8443"] "Origin" [ORIGIN]}
+          [status _ _] (sut/client-response {} ORIGIN "POST" "/add-key" headers
+                                           (fn [] (throw (AssertionError. "unexpected body read"))))]
+      (should= 404 status))))
+
 (describe "Local terminal socket"
   (it "approves once using the verifier, without creating a reusable passkey grant"
     (let [user (System/getProperty "user.name")
