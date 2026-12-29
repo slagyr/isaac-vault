@@ -88,13 +88,14 @@
   [java "--enable-native-access=ALL-UNNAMED" "-Dslf4j.internal.verbosity=WARN" "-cp" (str/join ":" classpath)
    "clojure.main" "-m" "isaac.vault.main"])
 
-(defn- preflight! [{:keys [agent-user broker-user witness-user approval-origin client-port java classpath tailscale
+(defn- preflight! [{:keys [agent-user approver-user broker-user witness-user approval-origin client-port java classpath tailscale
                             onepassword]}]
   (trusted-path! "/private/var/db" false)
   (trusted-path! PLISTS false)
   (when-not (and (every? #(str/starts-with? % "_") [broker-user witness-user])
                  (not (str/starts-with? agent-user "_"))
                  (not-empty (get (user-info agent-user) "dir"))
+                 (or (nil? approver-user) (not-empty (get (user-info approver-user) "dir")))
                  (int? client-port) (<= 1024 client-port 65535)
                  (vector? classpath) (seq classpath)
                  (not-any? #(Files/exists (path %) NOFOLLOW) (into [BASE] (plists)))

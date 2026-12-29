@@ -1,6 +1,7 @@
 (ns isaac.vault.broker-spec
   (:require [isaac.vault.authenticator :as auth]
             [isaac.vault.broker :as sut]
+            [isaac.vault.store :as store]
             [speclj.core :refer :all])
   (:import (java.time Instant)))
 
@@ -28,6 +29,30 @@
         (should= "denied" (sut/deny! broker id))
         (should= {:status "denied"} (sut/status broker id))
         (should= "refused" (sut/approve! broker id "not an assertion")))))
+
+  (it "does not publish an extra approval while the pending cap is full"
+    (with-open [broker (sut/open! (assoc @options :max-pending 1))]
+      (sut/request! broker "login" {:site "orchard"})
+      (should= {:error "too many pending"} (sut/request! broker "login" {:site "orchard"}))
+      (should= ["req-1"] (mapv :id (sut/pending broker)))
+      (should= {:event :request/throttled :reason "pending-cap" :action "login" :site "orchard"}
+               (last (store/audit-events (:conn broker))))
+      (swap! @clock #(.plusSeconds % 300))
+      (should= {:id "req-2" :status "pending"} (sut/request! broker "login" {:site "orchard"}))))
+
+  (it "counts accepted requests by action across sites for a rolling minute"
+    (let [other (get POLICY ["login" "orchard"])]
+      (with-open [broker (sut/open! (assoc @options :per-action-per-minute 1
+                                           :policy (assoc POLICY ["login" "farm"] other
+                                                           ["checkout" "farm"] (-> other (assoc :tier :per-use)
+                                                                                   (dissoc :lease-seconds)))))]
+        (sut/request! broker "login" {:site "orchard"})
+        (sut/deny! broker "req-1")
+        (swap! @clock #(.plusSeconds % 59))
+        (should= {:error "rate limited"} (sut/request! broker "login" {:site "farm"}))
+        (should= {:id "req-2" :status "pending"} (sut/request! broker "checkout" {:site "farm" :max 10}))
+        (swap! @clock #(.plusSeconds % 1))
+        (should= {:id "req-3" :status "pending"} (sut/request! broker "login" {:site "farm"})))))
 
   (it "never authorizes an unconfigured site"
     (with-open [broker (sut/open! @options)]

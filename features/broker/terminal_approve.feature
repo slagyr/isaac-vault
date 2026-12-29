@@ -22,7 +22,6 @@ Feature: Terminal approve — the fallback at Micah's own keyboard
       | action | login  |
       | site   | amazon |
 
-  @wip
   Scenario: the right passphrase at a terminal approves
     Given the terminal will type "teal-otter-sings"
     When "isaac-vault approve req-1" is run at a terminal
@@ -34,7 +33,6 @@ Feature: Terminal approve — the fallback at Micah's own keyboard
       | :request/approved | req-1 | terminal |
     And the audit has 0 entries matching "teal-otter-sings"
 
-  @wip
   Scenario: a wrong passphrase is refused
     Given the terminal will type "mallory-guess"
     When "isaac-vault approve req-1" is run at a terminal
@@ -42,7 +40,6 @@ Feature: Terminal approve — the fallback at Micah's own keyboard
     And the status of "req-1" is:
       | status | pending |
 
-  @wip
   Scenario: a passphrase piped in without a terminal is refused
     Given stdin is not a terminal and holds "teal-otter-sings"
     When "isaac-vault approve req-1" is run
@@ -51,7 +48,6 @@ Feature: Terminal approve — the fallback at Micah's own keyboard
     And the status of "req-1" is:
       | status | pending |
 
-  @wip
   Scenario: a passphrase given as an argument is refused
     When "isaac-vault approve req-1 --passphrase teal-otter-sings" is run at a terminal
     Then the command exit code is 1

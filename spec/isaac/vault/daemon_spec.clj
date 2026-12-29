@@ -1,9 +1,11 @@
 (ns isaac.vault.daemon-spec
   (:require [isaac.vault.authenticator :as auth]
+            [isaac.vault.broker :as broker]
             [isaac.vault.daemon :as sut]
             [isaac.vault.integrity :as integrity]
             [isaac.vault.json :as json]
             [isaac.vault.enrollment :as enrollment]
+            [isaac.vault.terminal :as terminal]
             [speclj.core :refer :all])
   (:import (java.net URI StandardProtocolFamily UnixDomainSocketAddress)
            (java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers)
@@ -25,7 +27,9 @@
     (try
       (with-open [daemon (sut/start! (merge config (cond-> options
                                                   (= :sibling (:admin-socket-path options))
-                                                  (assoc :admin-socket-path (str (.resolve path "admin"))))))] (exercise daemon socket))
+                                                  (assoc :admin-socket-path (str (.resolve path "admin")))
+                                                  (= :sibling (:terminal-socket-path options))
+                                                  (assoc :terminal-socket-path (str (.resolve path "terminal"))))))] (exercise daemon socket))
       (finally
         (with-open [entries (Files/list path)]
           (doseq [p (iterator-seq (.iterator entries))] (Files/deleteIfExists p)))
@@ -124,6 +128,24 @@
                            (send! (str "/approve/" id) ORIGIN (json/read-json assertion)))))))))))
   )
 
+(describe "Approval origin"
+  (it "does not serve an approval document or its script at the wrong authority"
+    (let [headers {"Host" ["approval.example"] "Origin" [ORIGIN]}]
+      (should= 404 (first (sut/client-response nil ORIGIN "GET" "/approval/req-1" headers (constantly nil))))
+      (should= 404 (first (sut/client-response nil ORIGIN "GET" "/approval.js" headers (constantly nil))))))
+
+  (it "uses the request authority for a navigation that sends no Origin header"
+    (let [headers {"Host" ["approval.example:8443"]}
+          [response headers script] (sut/client-response nil ORIGIN "GET" "/approval.js" headers (constantly nil))]
+      (should= 200 response)
+      (should= "default-src 'self'; frame-ancestors 'none'" (get headers "Content-Security-Policy"))
+      (should-contain "navigator.credentials.get" script)))
+
+  (it "rejects a mismatched Origin or ambiguous Host even on the approval authority"
+    (let [respond #(first (sut/client-response nil ORIGIN "GET" "/approval.js" % (constantly nil)))]
+      (should= 404 (respond {"Host" ["approval.example:8443"] "Origin" ["https://approval.example"]}))
+      (should= 404 (respond {"Host" ["approval.example:8443" "approval.example:8443"]})))))
+
 (describe "Administration socket"
   (it "does not accept a revocation from an unprivileged peer"
     (with-daemon {:admin-socket-path :sibling}
@@ -132,6 +154,29 @@
         (when-not (= "root" (System/getProperty "user.name"))
           (should-throw Exception
             (agent-call (.resolveSibling socket "admin") "{\"op\":\"revoke-key\",\"id\":\"stella\"}")))))))
+
+(describe "Local terminal socket"
+  (it "approves once using the verifier, without creating a reusable passkey grant"
+    (let [user (System/getProperty "user.name")
+          config {:agent-user "fixture-agent" :approver-user (when-not (= "root" user) user)
+                  :terminal-socket-path :sibling
+                  :policy {["login" "orchard"] {:tier :lease :lease-seconds 60 :ref "fruits" :pin "https://orchard.example"}}
+                  :vault {"fruits" {:password "fixture"}}
+                  :executor {:navigate! (fn [pin _] {:origin pin}) :perform! (constantly true)}}]
+      (with-daemon config
+        (fn [{:keys [broker]} socket]
+          (let [path (.resolveSibling socket "terminal")
+                command (fn [op & [secret]]
+                          (agent-call path (json/write-json
+                                             (cond-> {:op op :id "req-1"} secret (assoc :passphrase secret)))))]
+            (terminal/set-passphrase! (.resolveSibling socket "terminal-passphrase") "fixture phrase")
+            (broker/request! broker "login" {:site "orchard"})
+            (should= {"summary" "log in to orchard"} (command "pending"))
+            (should= {"status" "refused"} (command "approve" "wrong phrase"))
+            (should= {"status" "approved"} (command "approve" "fixture phrase"))
+            (should= {"status" "refused"} (command "approve" "fixture phrase"))
+            (should= {:id "req-2" :status "pending"}
+                     (broker/request! broker "login" {:site "orchard"}))))))))
 
 (describe "First-passkey page"
   (it "serves a no-store, unframeable setup page only on the configured authority"

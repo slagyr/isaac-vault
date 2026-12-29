@@ -5,7 +5,10 @@
             [isaac.vault.broker :as broker]
             [isaac.vault.enrollment :as enrollment]
             [isaac.vault.integrity :as integrity]
-            [isaac.vault.json :as json])
+            [isaac.vault.json :as json]
+            [isaac.vault.page :as page]
+            [isaac.vault.request :as request]
+            [isaac.vault.terminal :as terminal])
   (:import (com.sun.net.httpserver HttpExchange HttpHandler HttpServer)
            (java.io ByteArrayInputStream ByteArrayOutputStream Closeable InputStream)
            (java.net URI InetAddress InetSocketAddress StandardProtocolFamily UnixDomainSocketAddress)
@@ -43,9 +46,9 @@
       (throw (ex-info "unsafe database path" {})))
     (str file)))
 
-(defn- same-user? [^SocketChannel channel agent-user]
+(defn- allowed-peer? [^SocketChannel channel users]
   (let [^UnixDomainPrincipal peer (.getOption channel ExtendedSocketOptions/SO_PEERCRED)]
-    (= agent-user (.getName (.user peer)))))
+    (contains? users (.getName (.user peer)))))
 
 (defn- read-frame [^InputStream in]
   (let [out (ByteArrayOutputStream.)]
@@ -56,47 +59,66 @@
           (or (= -1 b) (zero? remaining)) nil
           :else (do (.write out b) (recur (dec remaining))))))))
 
-(defn- serve-peer! [channel user handler timer]
-  (when (same-user? channel user)
+(defn- serve-peer! [channel users handler timer]
+  (when (allowed-peer? channel users)
     (let [expiry (.schedule timer ^Runnable #(.close ^SocketChannel channel) READ_TIMEOUT_SECONDS TimeUnit/SECONDS)
           in (java.io.BufferedInputStream. (Channels/newInputStream channel))
           message (try (read-frame in) (catch Exception _ nil) (finally (.cancel expiry false)))
           response (if (nil? message) api/INVALID (handler message))]
       (.write (Channels/newOutputStream channel) (integrity/utf8 (str (json/write-json response) "\n"))))))
 
-(defn- admin-reply [broker message]
+(defn- admin-reply [broker passphrase-file message]
   (try
-    (let [{:strs [op id] :as body} (json/read-json message)]
-      (if (and (= #{"op" "id"} (set (keys body))) (= "revoke-key" op) (admin/key-id? id))
+    (let [{:strs [op id passphrase] :as body} (json/read-json message)
+          fields (set (keys body))]
+      (cond
+        (and (= #{"op" "id"} fields) (= "revoke-key" op) (admin/key-id? id))
         {:ok (boolean (enrollment/revoke! (:conn broker) (:witness! broker) id))}
-        api/INVALID))
+
+        (and (= #{"op" "passphrase"} fields) (= "set-passphrase" op)
+             passphrase-file (terminal/valid-passphrase? passphrase))
+        {:ok (locking (:lock broker) (terminal/set-passphrase! passphrase-file passphrase))}
+
+        :else api/INVALID))
     (catch Exception _ api/UNAVAILABLE)))
 
-(defn- socket-loop! [^ServerSocketChannel listener user handler workers timer]
-  (let [slots (Semaphore. MAX_AGENT_CONNECTIONS)]
+(defn terminal-reply [broker passphrase-file message]
+  (try
+    (let [{:strs [op id passphrase] :as body} (json/read-json message)
+          fields (set (keys body))]
+      (cond
+        (not (request/id? id)) api/INVALID
+        (and (= "pending" op) (= #{"op" "id"} fields))
+        (if-let [row (broker/pending-request broker id)] (select-keys row [:summary]) {:error "unknown request"})
+
+        (and (= "approve" op) (= #{"op" "id" "passphrase"} fields) (terminal/valid-passphrase? passphrase))
+        {:status (broker/approve-terminal! broker id #(terminal/matches? passphrase-file passphrase))}
+
+        :else api/INVALID))
+    (catch Exception _ api/UNAVAILABLE)))
+
+(defn- socket-loop! [^ServerSocketChannel listener users handler workers timer max-connections]
+  (let [slots (Semaphore. max-connections)]
     (while (.isOpen listener)
-      (when-let [channel (try (.accept listener) (catch java.nio.channels.AsynchronousCloseException _ nil))]
+      (when-let [channel (try (.accept listener) (catch java.nio.channels.ClosedChannelException _ nil))]
         (if-not (.tryAcquire slots)
           (.close channel)
           (try
             (.execute workers
                       (fn []
                         (try
-                          (with-open [peer channel] (serve-peer! peer user handler timer))
+                          (with-open [peer channel] (serve-peer! peer users handler timer))
                           (catch Exception _ nil)
                           (finally (.release slots)))))
             (catch RejectedExecutionException _ (.close channel) (.release slots))))))))
 
-(defn- client-reply [broker approval-origin ^HttpExchange exchange]
-  (let [method (.getRequestMethod exchange)
-        path (.getRawPath (.getRequestURI exchange))
-        origin (.getFirst (.getRequestHeaders exchange) "Origin")
-        registration? (and (:enrollment broker) (api/REGISTER_PATHS path))]
-    (if (and (or registration? origin) (not= origin approval-origin))
+(defn- client-reply [broker approval-origin method path origins read-proof!]
+  (let [registration? (and (:enrollment broker) (api/REGISTER_PATHS path))]
+    (if (and (or registration? (seq origins)) (not= [approval-origin] (vec origins)))
       [403 {:status "refused"}]
       (try
         (let [proof (when (and (= method "POST") (or registration? (.startsWith path "/approve/")))
-                      (json/read-utf8 (.getRequestBody exchange)))]
+                      (read-proof!))]
           (if registration? (api/registration broker method path proof) (api/client broker method path proof)))
         (catch Exception _ [400 api/INVALID])))))
 
@@ -111,17 +133,24 @@
             "Referrer-Policy" "no-referrer"}
        (slurp (io/resource (str "isaac/vault/" resource)) :encoding "UTF-8")])))
 
+(defn client-response [broker origin method path headers read-proof!]
+  (let [hosts (get headers "Host")
+        origins (get headers "Origin")]
+    (if (page/approval-route? path)
+      (page/response broker origin method path hosts origins)
+      (or (when (and (:enrollment broker) (= 1 (count hosts)))
+            (enrollment-page origin (first hosts) method path))
+          (let [[status body] (client-reply broker origin method path origins read-proof!)]
+            [status {"Content-Type" "application/json; charset=utf-8" "Cache-Control" "no-store"
+                     "X-Content-Type-Options" "nosniff"} (json/write-json body)])))))
+
 (defn- client-handler [broker origin]
   (reify HttpHandler
     (handle [_ exchange]
       (with-open [exchange exchange]
-        (let [[status headers body]
-              (or (when (:enrollment broker)
-                    (enrollment-page origin (.getFirst (.getRequestHeaders exchange) "Host")
-                                     (.getRequestMethod exchange) (.getRawPath (.getRequestURI exchange))))
-                  (let [[status body] (client-reply broker origin exchange)]
-                    [status {"Content-Type" "application/json; charset=utf-8" "Cache-Control" "no-store"
-                             "X-Content-Type-Options" "nosniff"} (json/write-json body)]))
+        (let [[status headers body] (client-response broker origin (.getRequestMethod exchange)
+                                      (.getRawPath (.getRequestURI exchange)) (.getRequestHeaders exchange)
+                                      #(json/read-utf8 (.getRequestBody exchange)))
               bytes (integrity/utf8 body)
               out (.getResponseHeaders exchange)]
           (doseq [[k v] headers] (.set out k v))
@@ -157,7 +186,7 @@
     (swap! cleanup conj #(Files/deleteIfExists socket))
     listener))
 
-(defn- allow-agent! [socket user]
+(defn- allow-user! [socket user]
   (let [p (.start (doto (ProcessBuilder. ^java.util.List ["/bin/chmod" "+a" (str "user:" user " allow write") (str socket)])
                     (.redirectError java.lang.ProcessBuilder$Redirect/DISCARD)
                     (.redirectOutput java.lang.ProcessBuilder$Redirect/DISCARD)))]
@@ -165,17 +194,24 @@
 
 (defn start!
   "Starts a peer-checked Unix socket and a loopback HTTP listener behind a TLS relay."
-  [{:keys [socket-path socket-group socket-agent-acl? admin-socket-path agent-user client-port approval-origin] :as config}]
-  (when-not (and (string? agent-user) (not-empty agent-user) (int? client-port) (<= 0 client-port 65535))
+  [{:keys [socket-path socket-group socket-agent-acl? admin-socket-path agent-user client-port approval-origin
+           terminal-socket-path approver-user terminal-approver-acl?] :as config}]
+  (when-not (and (string? agent-user) (not-empty agent-user) (int? client-port) (<= 0 client-port 65535)
+                 (or (nil? terminal-socket-path) (not= "root" agent-user))
+                 (or (nil? approver-user) (and (string? approver-user) (not-empty approver-user)
+                                               (not= agent-user approver-user))))
     (throw (ex-info "invalid listener configuration" {})))
   (let [socket (socket-path! socket-path)
         admin-socket (some-> admin-socket-path socket-path!)
-        broker (broker/open! (update config :db-path database-path!))
+        terminal-socket (some-> terminal-socket-path socket-path!)
+        db-path (database-path! (:db-path config))
+        passphrase-file (when terminal-socket (.resolveSibling (path db-path) "terminal-passphrase"))
+        broker (broker/open! (assoc config :db-path db-path))
         cleanup (atom [#(.close ^Closeable broker)])]
     (try
       (let [listener (bind! socket cleanup)
             _ (set-socket-mode! socket socket-group)
-            _ (when socket-agent-acl? (allow-agent! socket agent-user))
+            _ (when socket-agent-acl? (allow-user! socket agent-user))
             http (HttpServer/create (InetSocketAddress. (InetAddress/getByName "127.0.0.1") (int client-port)) 16)
             _ (swap! cleanup conj #(.stop http 0))
             workers (Executors/newVirtualThreadPerTaskExecutor)
@@ -186,11 +222,19 @@
         (.setExecutor http workers)
         (.start http)
         (let [admin-listener (when admin-socket (bind! admin-socket cleanup))
+              terminal-listener (when terminal-socket (bind! terminal-socket cleanup))
               _ (when admin-socket (set-socket-mode! admin-socket nil))
-              acceptors (cond-> [(Thread/startVirtualThread #(socket-loop! listener agent-user (partial api/agent broker) workers timer))]
-                          admin-listener (conj (Thread/startVirtualThread
-                                                 #(socket-loop! admin-listener "root" (partial admin-reply broker) workers timer))))]
-          (->Daemon broker (remove nil? [listener admin-listener]) (remove nil? [socket admin-socket])
+              _ (when terminal-socket
+                  (set-socket-mode! terminal-socket nil)
+                  (when (and approver-user terminal-approver-acl?) (allow-user! terminal-socket approver-user)))
+              services (cond-> [[listener #{agent-user} (partial api/agent broker) MAX_AGENT_CONNECTIONS]]
+                         admin-listener (conj [admin-listener #{"root"} (partial admin-reply broker passphrase-file) 2])
+                         terminal-listener (conj [terminal-listener (cond-> #{"root"} approver-user (conj approver-user))
+                                                  (partial terminal-reply broker passphrase-file) 2]))
+              acceptors (mapv (fn [[server users handler slots]]
+                                (Thread/startVirtualThread #(socket-loop! server users handler workers timer slots)))
+                              services)]
+          (->Daemon broker (mapv first services) (remove nil? [socket admin-socket terminal-socket])
                     http (.getAddress http) workers timer acceptors (atom false))))
       (catch Exception e
         (doseq [f (rseq @cleanup)] (try (f) (catch Exception _ nil)))

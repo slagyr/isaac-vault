@@ -1,0 +1,19 @@
+{:id :isaac.vault
+ :version "0.1.0"
+ :factory isaac.foundation.module.protocol/module
+ :isaac.agent/approval-sources {:vault {:factory isaac.vault.client.module/approval-source}}
+ :isaac.agent/tools {:vault/request {:factory isaac.vault.client.module/request-tool}
+                     :vault/status {:factory isaac.vault.client.module/status-tool}}
+ :isaac/cli {:vault {:usage "vault approve <id>"
+                    :summary "Approve a Vault request at the local terminal"
+                    :namespace isaac.vault.client.module :local-only true}}
+ :isaac.config/schema
+ {:vault {:schema {:type :map
+                   :description "Vault broker client configuration (no secrets)"
+                   :schema {:approval-origin {:type :string
+                                              :description "Exact tailnet HTTPS origin for client approval operations"}}}}
+  :tools {:schema {:type :map
+                   :schema {:vault__status {:type :map
+                                            :schema {:socket-path {:type :string :description "Vault agent Unix socket"}}}
+                            :vault__request {:type :map
+                                             :schema {:socket-path {:type :string :description "Vault agent Unix socket"}}}}}}}}

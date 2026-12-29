@@ -1,8 +1,17 @@
 (ns isaac.vault.features.helpers
-  (:require [clojure.string :as str]
+  (:require [clojure.edn :as edn]
+            [clojure.string :as str]
             [gherclj.core :as g]
+            [isaac.agent.approval.cli]
+            [isaac.foundation.cli.api :as cli-api]
+            [isaac.foundation.config.api :as config-api]
             [isaac.vault.approval :as approval]
             [isaac.vault.authenticator :as auth]
+            [isaac.vault.daemon :as daemon]
+            [isaac.vault.client.module :as module]
+            [isaac.vault.json :as json]
+            [isaac.vault.main :as cli]
+            [isaac.vault.terminal :as terminal]
             [isaac.vault.features.setup-helpers :as setup-helpers]
             [isaac.vault.broker :as broker]
             [isaac.vault.store :as store])
@@ -23,6 +32,12 @@
 
 (defn- records [{:keys [headers rows]}]
   (mapv #(zipmap (map keyword headers) %) rows))
+
+(defn limits! [table]
+  (g/assoc! :limits (update-vals (first (records table)) parse-long)))
+
+(defn passphrase! [value] (g/assoc! :initial-passphrase value))
+(defn type-passphrase! [value] (g/assoc! :typed value :terminal? true))
 
 (defn vault! [table]
   (g/assoc! :vault (into {} (map (juxt :ref #(dissoc % :ref))) (records table))))
@@ -49,14 +64,16 @@
   (when-not (g/get :options)
     (let [working (Files/createTempDirectory "vault-feature-" (make-array FileAttribute 0))
           clock (g/get :clock)
-          redirects (atom {}) fills (atom []) seqno (atom 0)]
-      (g/assoc! :working working :redirects redirects :fills fills
-                :options {:db-path (str (.resolve working "state.db"))
+          redirects (atom {}) fills (atom []) seqno (atom 0)
+          passphrase-file (.resolve working "terminal-passphrase")]
+      (when-let [initial (g/get :initial-passphrase)] (terminal/set-passphrase! passphrase-file initial))
+      (g/assoc! :passphrase-file passphrase-file :working working :redirects redirects :fills fills
+                :options (merge (g/get :limits) {:db-path (str (.resolve working "state.db"))
                           :clock #(deref clock) :approval-origin (g/get :origin)
                           :credentials (mapv :registration (vals (g/get :keys)))
                           :policy (g/get :policy) :vault (g/get :vault)
                           :mac-key (byte-array 32) :executor (browser redirects fills)
-                          :issue-handle! #(str "s-" (swap! seqno inc))})))
+                          :issue-handle! #(str "s-" (swap! seqno inc))}))))
   (g/assoc! :broker (broker/open! (g/get :options))))
 
 (defn stop! []
@@ -82,6 +99,62 @@
   (let [[action params] (intent table)]
     (g/assoc! :agent (record-agent! (broker/request! (g/get :broker) action params)))))
 
+(defn- run-command! [command at-terminal?]
+  (let [b (g/get :broker)
+        terminal! (fn [data] (daemon/terminal-reply b (g/get :passphrase-file) (json/write-json data)))
+        ops {:terminal? #(and at-terminal? (g/get :terminal?))
+             :read-passphrase! (fn [_] (char-array (g/get :typed)))
+             :pending! #(:summary (terminal! {:op "pending" :id %}))
+             :approve! (fn [id secret]
+                         (= "approved" (:status (terminal! {:op "approve" :id id :passphrase secret}))))}]
+    (g/assoc! :command-result (cli/terminal-command! ops (vec (rest (str/split command #" +")))))))
+
+(defn run-at-terminal! [command] (run-command! command true))
+(defn run-without-terminal! [command] (run-command! command false))
+
+(defn command-output [value]
+  (g/should (str/includes? (str/join "\n" (g/get-in [:command-result :lines])) value)))
+
+(defn- client-call [origin method path proof]
+  (let [headers {"Host" [(.getAuthority (java.net.URI. origin))] "Origin" [origin]}]
+    (daemon/client-response (g/get :broker) (g/get :origin) method path headers (constantly proof))))
+
+(defn open-page! [id origin]
+  (g/assoc! :page (client-call origin "GET" (str "/approval/" id) nil)))
+
+(defn approve-from-page! [label id]
+  (let [origin (g/get :origin)]
+    (open-page! id origin)
+    (let [[status _ html] (g/get :page)
+          [_ page-id] (re-find #"id=\"request-id\">(req-[0-9]+)</code>" html)]
+      (when (and (= 200 status) page-id)
+        (let [[status _ body] (client-call origin "GET" (str "/challenge/" page-id) nil)]
+          (when (= 200 status)
+            (let [challenge (get-in (json/read-json body) ["publicKey" "challenge"])
+                  proof (auth/assertion (g/get-in [:keys label]) challenge origin)]
+              (g/assoc! :page-result (client-call origin "POST" (str "/approve/" page-id) proof)))))))))
+
+(defn approval-source-pending! []
+  (let [manifest (edn/read-string (slurp "modules/isaac.vault/resources/isaac-manifest.edn"))
+        options {:_raw-args [] :config {:module-index {(:id manifest) {:manifest manifest}}}}
+        output (with-redefs [config-api/resolved-slice (constantly (g/get :origin))
+                             module/-http-call! (fn [origin method path proof]
+                                                  (let [[status _ body] (client-call origin method path proof)]
+                                                    [status (json/read-json body)]))]
+                 (with-out-str (cli-api/run :approvals options)))]
+    (g/assoc! :approval-source-output output)))
+
+(defn approval-source-returns [table]
+  (g/should= (apply str (for [{:keys [id summary]} (records table)] (str "vault  " id "  " summary "\n")))
+             (g/get :approval-source-output)))
+
+(defn page-status [expected] (g/should= expected (first (g/get :page))))
+(defn page-contains [text] (g/should (str/includes? (last (g/get :page)) text)))
+(defn page-not-contains [text] (g/should-not (str/includes? (last (g/get :page)) text)))
+(defn page-headers [table]
+  (doseq [{:keys [header value]} (records table)]
+    (g/should= value (get (second (g/get :page)) header))))
+
 (defn- test-proof [label id change]
   (let [row (get @(:requests (g/get :broker)) id)
         key (or (g/get-in [:keys label]) (auth/create label))]
@@ -103,6 +176,8 @@
     (approve-changed! label id {:action action :params params})))
 
 (defn approve-origin! [label id origin] (approve-changed! label id {:client-origin origin}))
+
+(defn deny! [_label id] (g/assoc! :client (broker/deny! (g/get :broker) id)))
 
 (defn replay! [id other-id] (submit! other-id (g/get-in [:proofs id])))
 
@@ -136,7 +211,11 @@
 (defn agent-response [table] (g/should= (kv table) (g/get :agent)))
 (defn client-response [expected] (g/should= expected (g/get :client)))
 (defn client-records [table] (g/should= (records table) (g/get :client)))
-(defn status [id table] (g/should= (kv table) (record-agent! (broker/status (g/get :broker) id))))
+(defn status [id table]
+  (let [expected (kv table)
+        response (record-agent! (broker/status (g/get :broker) id))]
+    (g/should= expected (if (= {:status "approved"} expected)
+                         (select-keys response [:status]) response))))
 (defn not-leaked [s] (g/should-not (str/includes? (pr-str (g/get :agent-history)) s)))
 (defn no-pending [] (g/should= [] (broker/pending (g/get :broker))))
 (defn fills [table] (g/should= (records table) (mapv #(dissoc % :action) @(g/get :fills))))
@@ -151,8 +230,11 @@
                       (= expected (into {} (map (fn [k] [k (str (get actual k))])) (keys expected))))
                     (events)))))
 
-(defn audit-count [n event]
-  (g/should= n (count (filter #(= event (str (:event %))) (events)))))
+(defn audit-count [n pattern]
+  (let [matches? (if (str/starts-with? pattern ":")
+                   #(= pattern (str (:event %)))
+                   #(str/includes? (pr-str %) pattern))]
+    (g/should= n (count (filter matches? (events))))))
 
 (defn audit-verification [table]
   (g/should= (kv table) (update-vals (g/get :verification) str)))

@@ -23,7 +23,6 @@ Feature: Limits — a flooding agent cannot wear the approver down
     And approver key "stella-phone" is registered
     And the broker is running
 
-  @wip
   Scenario: a request past the pending cap is refused and never shown
     Given the agent requested:
       | action | login  |
@@ -42,7 +41,6 @@ Feature: Limits — a flooding agent cannot wear the approver down
       | event              | reason      |
       | :request/throttled | pending-cap |
 
-  @wip
   Scenario: one action asked for too fast is rate limited
     Given the agent requested:
       | action | checkout |
@@ -69,7 +67,6 @@ Feature: Limits — a flooding agent cannot wear the approver down
       | event              | reason     |
       | :request/throttled | rate-limit |
 
-  @wip
   Scenario: the rate limit resets after a minute
     Given the agent requested:
       | action | checkout |

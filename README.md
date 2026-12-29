@@ -1,7 +1,7 @@
 # isaac-vault
 
 A broker that lets Isaac agents request named actions without the model seeing
-a secret. A human approves with a passkey, and the broker runs the action with
+a secret. A human approves with a passkey or at a trusted terminal, and the broker runs the action with
 credentials read from 1Password. See [the threat model](THREAT_MODEL.md) for
 trust boundaries and work required before a production deployment.
 
@@ -28,7 +28,8 @@ root-owned, non-agent-writable paths. Package `src/` and `resources/` together
 in a jar; resolve `clojure -Spath` as a build user, and install the resulting
 jars separately. Do not run the Clojure CLI or a package manager as root from
 an agent checkout. Run the pinned JVM entry point via a root-owned command
-named `isaac-vault`; e.g. an operator-written wrapper ending in:
+named `isaac-vault` (install it at `/usr/local/bin/isaac-vault` to use the
+Isaac CLI integration); e.g. an operator-written wrapper ending in:
 
 ```sh
 ulimit -c 0 || exit 1
@@ -46,6 +47,7 @@ path of a root-owned EDN file. Setup takes these values in addition to `:policy`
 | `:broker-user`, `:witness-user` | Distinct unused local service-account names, e.g. `_isaacvault`, `_isaacwitness`. |
 | `:java`, `:classpath` | Absolute canonical path of the trusted Java 21+ executable and a vector of absolute canonical jar paths. |
 | `:tailscale` | Absolute canonical path of the trusted Tailscale CLI. Setup verifies but does not change Serve or Funnel. |
+| `:approver-user` | Optional existing local operator account, distinct from the agent, broker and witness. If omitted, the terminal socket accepts only root. |
 | `:funnel-origin` | The current public HTTPS origin. The approval origin must use a different, explicit HTTPS port. |
 
 1. Reserve an unused loopback port on the trusted host. Configure Tailscale
@@ -72,7 +74,11 @@ path of a root-owned EDN file. Setup takes these values in addition to `:policy`
    the code into a chat or URL. `sudo isaac-vault revoke-key ID` (credential ID
    or label) revokes the key from a root terminal. Revocation never reopens
    first enrollment; a lost key requires an operator-managed recovery.
-5. Confirm `isaac-vault witness check` from a privileged operator context and
+5. At a root terminal, use `sudo isaac-vault set-passphrase` and enter a
+   strong, unique passphrase twice at the masked prompts. The terminal fallback
+   stays disabled until this succeeds. The broker stores a salted PBKDF2 verifier
+   in its private home, not the passphrase. Run the same command to rotate it.
+6. Confirm `isaac-vault witness check` from a privileged operator context and
    monitor the witness job's stderr for `witness/missing-seq` and
    `witness/verification-failed`. The witness checks every minute; a transient
    commit/publication gap can warrant a second check. Forward its warnings and
@@ -81,7 +87,39 @@ path of a root-owned EDN file. Setup takes these values in addition to `:policy`
    change Serve or write the witness journal.
 
 The standalone `isaac-vault setup` is the privileged entry point. Do not run
-this through Isaac's agent process. Registry/approval-source wiring is separate.
+this through Isaac's agent process.
+
+## Approve a request
+
+* On a phone connected to the tailnet, open `/approval/REQ-ID` at the exact
+  configured HTTPS origin. Confirm the broker's action and parameters, then tap
+  **Approve with passkey**. Only the broker's own content may be served there.
+  Keep TLS termination on the dedicated Tailscale Serve port, preserve the
+  original `Host` including the port, and never route this backend from Funnel.
+* At a trusted local or SSH terminal on the broker host, run
+  `isaac-vault approve REQ-ID` as the configured operator (or root). Check the
+  broker summary at the masked prompt before typing the passphrase. Never put
+  the passphrase in a command, environment variable, pipe, or chat. A terminal
+  alone is not proof of human presence; keep both the operator's account and the
+  passphrase out of the agent's reach. This approves only that request, even for
+  lease or standing policies; reusable grants require a verifiable passkey
+  assertion. Accepted approval does not guarantee execution succeeded.
+
+### Isaac client module
+
+Install the `isaac.vault` module from Isaac's catalog, or declare its coordinate
+with `:deps/root "modules/isaac.vault"` and a reviewed landed Git SHA. Use
+`isaac-agent` v0.1.111 or newer for the approval source contract. In Isaac's
+config, set `:vault {:approval-origin "https://approve.example:8443"}` to your
+actual tailnet approval origin. `isaac approvals` lists the broker-written
+summaries under `vault`; the approval relay accepts WebAuthn assertion JSON,
+**not** the terminal passphrase. `isaac vault approve REQ-ID` runs the installed
+terminal command on the same host; Isaac's remote CLI cannot run it. For the
+agent, allow `:vault/request` and `:vault/status` in the crew's tool policy to
+expose `vault__request` and `vault__status`. These tools use only the agent
+socket; neither can approve. To override the socket path, set `:socket-path`
+in the `:vault__request` and `:vault__status` entries under `:tools` in Isaac's
+config.
 
 ## Run without the installer
 
@@ -96,6 +134,8 @@ executor code and SDK installation inaccessible for writes by the agent.
 | `:approval-origin` | Exact serialized HTTPS approval origin, including any non-default port, without a path or trailing slash. |
 | `:socket-path`, `:socket-group`, `:agent-user` | Dedicated Unix socket path, optional group for the agent, and expected peer account name. The socket parent must be broker-owned and not writable by the group or others. Provision group traversal to the socket but not the DB. Remove a stale socket explicitly after confirming the broker is stopped. |
 | `:client-port` | TCP port on loopback. Configure the approval relay to terminate TLS at the exact approval origin. |
+| `:max-pending`, `:per-action-per-minute` | Positive integers. Defaults: 10 pending requests total and five admitted requests of each action across all sites in a rolling minute. Expired requests do not fill the pending cap. |
+| `:terminal-socket-path`, `:admin-socket-path`, `:approver-user` | Optional local terminal fallback. Keep the admin socket root-only; provision terminal socket access only for root and the distinct operator account. The existing macOS installer handles these paths and ACLs for new installations. |
 | `:db-path` | SQLite file in a broker-owned mode-0700 directory. |
 | `:mac-key-file`, `:token-file` | Paths to the persistent unpadded base64url-encoded 32-byte MAC key and the read-only service account token. |
 | `:credentials` | Vector of preregistered `{:id … :label … :user-handle … :cose …}` maps. Byte values are unpadded base64url. |
@@ -119,6 +159,8 @@ executor response, secret, page output, or cookie is part of the agent result.
   result with an opaque session handle; the API does not redeem handles.
 * **Client:** `GET /pending`, `GET /challenge/{id}` for WebAuthn get options,
   `POST /approve/{id}` with the browser's assertion JSON, and `POST /deny/{id}`.
+  `GET /approval/{id}` serves a pending request at the configured approval origin;
+  expired or resolved requests no longer have an approval page.
   With setup enrollment enabled, `GET /enroll` serves the local bootstrap page
   and `POST /register/options` / `POST /register` require the one-time terminal
   code. Enrollment is never available on the agent socket. Approval and execution are separate:

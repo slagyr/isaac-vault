@@ -41,7 +41,7 @@
       (not (root?)) (failure "setup must run with sudo")
       (not (terminal?)) (failure "token must be typed at a terminal")
       :else
-      (let [{:keys [agent-user broker-user witness-user approval-origin funnel-origin] :as settings} (settings!)]
+      (let [{:keys [agent-user approver-user broker-user witness-user approval-origin funnel-origin] :as settings} (settings!)]
         (cond
           (not (approval-port? approval-origin funnel-origin))
           (failure "approval origin must be its own tailnet-only port")
@@ -49,6 +49,10 @@
                     (= 3 (count (set [agent-user broker-user witness-user])))
                     (not-any? #{"root"} [agent-user broker-user witness-user])))
           (failure "setup requires three distinct non-root accounts")
+          (and (some? approver-user)
+               (not (and (account? approver-user)
+                         (not (contains? #{"root" agent-user broker-user witness-user} approver-user)))))
+          (failure "terminal approver must be a distinct local account")
           :else (do (preflight! settings) (handoff! host settings)))))
     (catch Exception e
       (failure (case (:operator-message (ex-data e))

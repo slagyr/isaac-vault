@@ -2,14 +2,12 @@
   (:refer-clojure :exclude [agent])
   (:require [isaac.vault.broker :as broker]
             [isaac.vault.enrollment :as enrollment]
-            [isaac.vault.json :as json]))
+            [isaac.vault.json :as json]
+            [isaac.vault.request :as request]))
 
 (def PARAMS {"site" :site "max" :max})
 (def INVALID {:error "invalid request"})
 (def UNAVAILABLE {:error "broker unavailable"})
-
-(defn- request-id? [v]
-  (and (string? v) (boolean (re-matches #"req-[1-9][0-9]{0,18}" v))))
 
 (defn- parse [message]
   (try (json/read-json message) (catch Exception _ nil)))
@@ -24,7 +22,7 @@
       (case op
         "request" (if (= #{"op" "action" "params"} (set (keys payload)))
                     (broker/request! broker action (params-map params)) INVALID)
-        "status" (if (and (= #{"op" "id"} (set (keys payload))) (request-id? id))
+        "status" (if (and (= #{"op" "id"} (set (keys payload))) (request/id? id))
                    (broker/status broker id) INVALID)
         INVALID))
     (catch Exception _ UNAVAILABLE)))

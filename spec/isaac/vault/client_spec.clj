@@ -1,0 +1,45 @@
+(ns isaac.vault.client-spec
+  (:require [isaac.agent.approval.source :as source]
+            [isaac.foundation.cli.api :as cli]
+            [isaac.vault.client.module :as sut]
+            [speclj.core :refer :all]))
+
+(describe "Isaac integration"
+  (it "lists only the request ID and broker summary from the pending client API"
+    (let [called (atom [])
+          send! (fn [& args] (swap! called conj (vec args))
+                  [200 [{"id" "req-7" "summary" "checkout on the moon" "expires" "later"}]])]
+      (should= [{:id "req-7" :summary "checkout on the moon"}]
+               (source/pending (sut/source send!)))
+      (should= [["GET" "/pending" nil]] @called)))
+
+  (it "passes the assertion proof through without parsing or modifying it"
+    (let [send! (fn [method path proof]
+                  (should= ["POST" "/approve/req-19" "  opaque proof\n"] [method path proof])
+                  [200 {"status" "approved"}])]
+      (should= :approved (source/approve (sut/source send!) "req-19" "  opaque proof\n"))))
+
+  (it "sends only status and request ID to the agent socket"
+    (let [call! (fn [socket request]
+                  (should= ["/fixture/vault.sock" {:op "status" :id "req-19"}] [socket request])
+                  {"status" "pending"})]
+      (with-redefs [sut/socket-call! call!]
+        (let [tool (sut/status-tool {:socket-path "/fixture/vault.sock"})]
+          (should= "{\"status\":\"pending\"}" ((:handler tool) {"id" "req-19"}))))))
+
+  (it "requests a typed action on the agent socket without sending arbitrary fields"
+    (let [call! (fn [socket request]
+                  (should= ["/fixture/vault.sock" {:op "request" :action "checkout" :params {:site "orchard" :max 10}}]
+                           [socket request])
+                  {"id" "req-19" "status" "pending"})]
+      (with-redefs [sut/socket-call! call!]
+        (let [submit! (:handler (sut/request-tool {:socket-path "/fixture/vault.sock"}))]
+          (should= "Invalid Vault request" (submit! {"action" "login" "site" "orchard" "proof" "unexpected"}))
+          (should= "{\"id\":\"req-19\",\"status\":\"pending\"}"
+                   (submit! {"action" "checkout" "site" "orchard" "max" 10}))))))
+
+  (it "does not launch the terminal command with any extra argument"
+    (with-redefs [sut/launch! (fn [& _] (throw (AssertionError. "unexpected launch")))]
+      (binding [*err* (java.io.StringWriter.)]
+        (should= 1 (cli/run :vault {:_raw-args ["approve" "req-7" "extra"]})))))
+  )

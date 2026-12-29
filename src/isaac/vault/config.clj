@@ -12,7 +12,7 @@
 (def PRIVATE-DIR (PosixFilePermissions/fromString "rwx------"))
 (def PRIVATE-FILE (PosixFilePermissions/fromString "rw-------"))
 
-(defn- read-private! [^String value]
+(defn read-private! [^String value]
   (let [path (.normalize (.toAbsolutePath (Path/of value (make-array String 0))))
         parent (.getParent path)
         user (System/getProperty "user.name")]

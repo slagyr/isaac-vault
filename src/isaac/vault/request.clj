@@ -4,6 +4,9 @@
 (defn site? [x]
   (and (string? x) (boolean (re-matches #"[a-z0-9][a-z0-9-]{0,63}" x))))
 
+(defn id? [v]
+  (and (string? v) (boolean (re-matches #"req-[1-9][0-9]{0,18}" v))))
+
 (def SITE {:type :string :validate site?})
 (def LIMIT {:type :long :validate #(and (int? %) (pos? %))})
 (def ACTIONS {"login" {:site SITE} "checkout" {:site SITE :max LIMIT}})

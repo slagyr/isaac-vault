@@ -1,9 +1,9 @@
 {:tasks
  {spec {:doc "Run Speclj specs (JVM)"
-        :task (apply shell "clojure" "-M:test:spec" (or (seq *command-line-args*) ["spec"]))}
+        :task (apply shell "clojure" "-M:test:module-test:spec" (or (seq *command-line-args*) ["spec"]))}
   features {:doc "Run gherclj scenarios; use --include-wip while implementing"
             :task (let [args *command-line-args*]
-                    (apply shell "clojure" "-M:test:features"
+                    (apply shell "clojure" "-M:test:module-test:features"
                            (if (some #{"--include-wip"} args)
                              (remove #{"--include-wip"} args)
                              (concat ["-t" "~wip"] args))))}

@@ -11,8 +11,11 @@
            (java.time Instant)))
 
 (def REQUEST_LIFETIME_MS 300000)
+(def RATE_WINDOW_MS 60000)
+(def DEFAULT_MAX_PENDING 10)
+(def DEFAULT_PER_ACTION_PER_MINUTE 5)
 
-(defrecord Broker [conn lock requests clock verifier policy mac-key vault executor issue-handle! witness! enrollment]
+(defrecord Broker [conn lock requests limits recent clock verifier policy mac-key vault executor issue-handle! witness! enrollment]
   Closeable
   (close [_] (locking lock (.close ^Connection conn))))
 
@@ -26,18 +29,22 @@
          false)))
 
 (defn open!
-  [{:keys [db-path approval-origin credentials clock policy mac-key vault executor issue-handle! witness! enrollment]
-    :or {clock #(Instant/now) issue-handle! #(str "s-" (integrity/nonce))}}]
+  [{:keys [db-path approval-origin credentials clock policy mac-key vault executor issue-handle! witness! enrollment
+           max-pending per-action-per-minute]
+    :or {max-pending DEFAULT_MAX_PENDING per-action-per-minute DEFAULT_PER_ACTION_PER_MINUTE
+         clock #(Instant/now) issue-handle! #(str "s-" (integrity/nonce))}}]
   (when-not (and (string? db-path) (not-empty db-path)
                  (bytes? mac-key) (= 32 (alength ^bytes mac-key))
                  (ifn? vault) (ifn? (:navigate! executor)) (ifn? (:perform! executor))
-                 (map? policy) (every? valid-policy? policy))
+                 (map? policy) (every? valid-policy? policy)
+                 (pos-int? max-pending) (pos-int? per-action-per-minute))
     (throw (ex-info "invalid broker configuration" {})))
   (when (and enrollment (seq credentials)) (throw (ex-info "enrollment requires an empty credential config" {})))
   (let [verifier (approval/verifier approval-origin credentials)
         conn (store/open! db-path)]
     (try
-      (->Broker conn (Object.) (atom {}) clock verifier policy (aclone ^bytes mac-key) vault executor issue-handle! witness!
+      (->Broker conn (Object.) (atom {}) {:max-pending max-pending :per-action-per-minute per-action-per-minute}
+                (atom {}) clock verifier policy (aclone ^bytes mac-key) vault executor issue-handle! witness!
                 (when enrollment
                   (enrollment/open conn approval-origin enrollment #(.toEpochMilli ^Instant (clock)) witness!
                                    (fn [tx id count] (grants/advance-counter! tx mac-key id count)))))
@@ -60,13 +67,22 @@
 (defn status [broker id]
   (if-let [row (get @(:requests broker) id)] (read-status (now-ms broker) row) {:error "unknown request"}))
 
+(defn- pending? [now row]
+  (and (= "pending" (:status row)) (not (expired? now row))))
+
+(defn- pending-summary [{:keys [id expires] :as row}]
+  {:id id :summary (request/summary row) :expires (str (Instant/ofEpochMilli expires))})
+
 (defn pending [broker]
   (let [now (now-ms broker)]
     (->> @(:requests broker) vals
-         (filter #(and (= "pending" (:status %)) (not (expired? now %))))
+         (filter #(pending? now %))
          (sort-by (juxt :expires :id))
-         (mapv (fn [{:keys [id expires] :as row}]
-                 {:id id :summary (request/summary row) :expires (str (Instant/ofEpochMilli expires))})))))
+         (mapv pending-summary))))
+
+(defn pending-request [broker id]
+  (let [row (get @(:requests broker) id)]
+    (when (pending? (now-ms broker) row) (pending-summary row))))
 
 (defn challenge-options [broker id]
   (let [row (get @(:requests broker) id)]
@@ -90,24 +106,42 @@
         (swap! requests assoc id (assoc row :status "failed" :result "execution failed"))
         "failed"))))
 
-(defn- create! [{:keys [requests mac-key verifier lock] :as broker} intent policy]
+(defn- throttle! [broker intent error reason]
+  (transaction! broker #(store/audit! % {:event :request/throttled :reason reason
+                                         :action (:action intent) :site (get-in intent [:params :site])}))
+  {:error error})
+
+(defn- create-row! [{:keys [mac-key verifier] :as broker} intent policy now]
+  (transaction! broker
+    (fn [tx]
+      (let [row (assoc intent :id (store/next-id! tx) :policy policy :nonce (integrity/nonce)
+                       :origin (:origin verifier) :expires (+ now REQUEST_LIFETIME_MS))]
+        (store/audit! tx (action-event row :request/created))
+        (assoc row :status (if (grants/reusable! tx mac-key (current-verifier broker) row now) "executing" "pending"))))))
+
+(defn- create! [{:keys [requests limits recent lock] :as broker} {:keys [action] :as intent} policy]
   (locking lock
-    (let [row (transaction! broker
-                (fn [tx]
-                  (let [now (now-ms broker)
-                        row (assoc intent :id (store/next-id! tx) :policy policy :nonce (integrity/nonce)
-                                   :origin (:origin verifier) :expires (+ now REQUEST_LIFETIME_MS))]
-                    (store/audit! tx (action-event row :request/created))
-                    (assoc row :status (if (grants/reusable! tx mac-key (current-verifier broker) row now) "executing" "pending")))))]
-      (swap! requests assoc (:id row) row)
-      row)))
+    (let [now (now-ms broker)
+          within-window (filterv #(< (- now %) RATE_WINDOW_MS) (get @recent action))]
+      (cond
+        (<= (:max-pending limits) (count (filter #(pending? now %) (vals @requests))))
+        (throttle! broker intent "too many pending" "pending-cap")
+
+        (<= (:per-action-per-minute limits) (count within-window))
+        (throttle! broker intent "rate limited" "rate-limit")
+
+        :else
+        (let [row (create-row! broker intent policy now)]
+          (swap! recent assoc action (conj within-window now))
+          (swap! requests assoc (:id row) row)
+          row)))))
 
 (defn request! [broker action params]
   (let [{:keys [error] :as intent} (request/validate action params)]
     (if error intent
         (if-let [policy (get (:policy broker) [action (:site params)])]
           (let [{:keys [id status] :as row} (create! broker intent policy)]
-            {:id id :status (if (= "executing" status) (complete! broker row) status)})
+            (if (:error row) row {:id id :status (if (= "executing" status) (complete! broker row) status)}))
           {:error "unknown site"}))))
 
 (defn- refuse! [tx id reason]
@@ -138,6 +172,17 @@
                       (let [claimed (transaction! broker #(authorize! % broker row proof))]
                         (when claimed (swap! requests assoc id claimed) claimed))))]
     (if execution (do (complete! broker execution) "approved") "refused")))
+
+(defn approve-terminal! [{:keys [lock requests] :as broker} id verify!]
+  (let [claimed (locking lock
+                  (let [row (get @requests id)]
+                    (when (and (pending? (now-ms broker) row) (verify!) (pending? (now-ms broker) row))
+                      (let [claimed (assoc row :status "executing")]
+                        (transaction! broker #(store/audit! % (assoc (action-event row :request/approved) :key "terminal")))
+                        (swap! requests assoc id claimed)
+                        claimed))))]
+    ;; No assertion exists to re-verify on grant reuse; terminal approval authorizes this request only.
+    (if claimed (do (complete! broker claimed) "approved") "refused")))
 
 (defn deny! [{:keys [lock requests] :as broker} id]
   (locking lock

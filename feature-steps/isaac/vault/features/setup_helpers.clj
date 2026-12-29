@@ -27,7 +27,9 @@
     (g/update! :settings merge settings)))
 
 (defn typed! [token] (g/assoc-in! [:fake :typed] token))
-(defn piped! [token] (g/update! :fake assoc :terminal? false :pipe-input token))
+(defn piped! [value]
+  (g/assoc! :terminal? false :typed value)
+  (when (g/get :fake) (g/update! :fake assoc :terminal? false :pipe-input value)))
 
 (defn copies! [{:keys [rows]}]
   (doseq [[place owner] rows]

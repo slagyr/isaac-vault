@@ -8,6 +8,7 @@
             [isaac.vault.json :as json]
             [isaac.vault.macos :as macos]
             [isaac.vault.store :as store]
+            [isaac.vault.terminal :as terminal]
             [isaac.vault.witness :as witness])
   (:import (java.net StandardProtocolFamily UnixDomainSocketAddress)
            (java.nio.channels Channels SocketChannel))
@@ -41,13 +42,32 @@
   (binding [*out* *err*] (doseq [line lines] (println line)))
   exit)
 
+(defn- socket-call! [socket payload]
+  (with-open [client (SocketChannel/open StandardProtocolFamily/UNIX)]
+    (.connect client (UnixDomainSocketAddress/of ^String socket))
+    (.write (Channels/newOutputStream client) (integrity/utf8 (str (json/write-json payload) "\n")))
+    (json/read-json (json/read-utf8 (Channels/newInputStream client)))))
+
 (defn- revoke! [id]
-  (let [socket (:admin-socket (deployment/paths macos/BASE))]
-    (with-open [client (SocketChannel/open StandardProtocolFamily/UNIX)]
-      (.connect client (UnixDomainSocketAddress/of socket))
-      (.write (Channels/newOutputStream client)
-              (integrity/utf8 (str (json/write-json {:op "revoke-key" :id id}) "\n")))
-      (true? (get (json/read-json (json/read-utf8 (Channels/newInputStream client))) "ok")))))
+  (true? (get (socket-call! (:admin-socket (deployment/paths macos/BASE)) {:op "revoke-key" :id id}) "ok")))
+
+(defn terminal-command! [ops [command id :as argv]]
+  (try
+    (case command
+      "approve" (if (= 2 (count argv)) (terminal/approve-command! ops id)
+                    {:exit 1 :lines ["Usage: isaac-vault approve ID"]})
+      "set-passphrase" (if (= 1 (count argv)) (terminal/set-command! ops)
+                            {:exit 1 :lines ["Usage: isaac-vault set-passphrase"]}))
+    (catch Exception _ {:exit 1 :lines ["vault operation failed"]})))
+
+(defn- terminal-ops []
+  (let [tty (delay (macos/terminal))
+        {:keys [admin-socket terminal-socket]} (deployment/paths macos/BASE)]
+    {:root? macos/root? :terminal? #(boolean @tty)
+     :read-passphrase! #(.readPassword ^java.io.Console @tty ^String % (object-array 0))
+     :pending! #(get (socket-call! terminal-socket {:op "pending" :id %}) "summary")
+     :approve! (fn [id secret] (= "approved" (get (socket-call! terminal-socket {:op "approve" :id id :passphrase secret}) "status")))
+     :set-passphrase! #(true? (get (socket-call! admin-socket {:op "set-passphrase" :passphrase %}) "ok"))}))
 
 (defn- stderr! [data] (.println System/err (json/write-json data)))
 
@@ -65,7 +85,7 @@
 
 (defn- usage! []
   (binding [*out* *err*]
-    (println "Usage: isaac-vault setup CONFIG | serve CONFIG | revoke-key ID | witness check [BASE] | verify-audit CONFIG [SEQUENCE DIGEST]"))
+    (println "Usage: isaac-vault setup CONFIG | serve CONFIG | revoke-key ID | approve ID | set-passphrase | witness check [BASE] | verify-audit CONFIG [SEQUENCE DIGEST]"))
   2)
 
 (defn -main [& argv]
@@ -76,6 +96,7 @@
                  "revoke-key" (if (= 2 (count argv))
                                 (report! (admin/revoke-key! {:root? macos/root? :terminal? macos/terminal :revoke! revoke!} file))
                                 (usage!))
+                 ("approve" "set-passphrase") (report! (terminal-command! (terminal-ops) argv))
                  "serve" (if (= 2 (count argv)) (do (serve! file) 0) (usage!))
                  "verify-audit" (if (#{2 4} (count argv)) (verify! file sequence digest) (usage!))
                  "witness" (if (or (and (= "check" file) (#{2 3} (count argv)))

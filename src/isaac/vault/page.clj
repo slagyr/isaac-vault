@@ -1,0 +1,31 @@
+(ns isaac.vault.page
+  (:require [clojure.java.io :as io]
+            [clojure.string :as str]
+            [isaac.vault.broker :as broker])
+  (:import (java.net URI)))
+
+(def HEADERS {"Cache-Control" "no-store" "X-Content-Type-Options" "nosniff"
+              "Content-Security-Policy" "default-src 'self'; frame-ancestors 'none'"
+              "Referrer-Policy" "no-referrer"})
+
+(defn approval-route? [path]
+  (or (= "/approval.js" path) (str/starts-with? path "/approval/")))
+
+(defn- resource [name] (slurp (io/resource (str "isaac/vault/" name)) :encoding "UTF-8"))
+
+(defn- html-escape [s]
+  (str/escape s {\< "&lt;" \> "&gt;" \& "&amp;" \" "&quot;" \' "&#39;"}))
+
+(defn response [broker origin method path hosts origins]
+  (let [allowed? (and (= "GET" method) (= [(.getAuthority (URI. origin))] (vec hosts))
+                      (or (empty? origins) (= [origin] (vec origins))))]
+    (or (when allowed?
+          (if (= "/approval.js" path)
+            [200 (assoc HEADERS "Content-Type" "text/javascript; charset=utf-8") (resource "approval.js")]
+            (when-let [[_ id] (re-matches #"/approval/(req-[1-9][0-9]{0,18})" path)]
+              (when-let [{:keys [summary expires]} (broker/pending-request broker id)]
+                [200 (assoc HEADERS "Content-Type" "text/html; charset=utf-8")
+                 (let [values {"id" id "summary" summary "expires" expires}]
+                   (str/replace (resource "approval.html") #"\{\{(id|summary|expires)\}\}"
+                                (fn [[_ key]] (html-escape (get values key)))))]))))
+        [404 (assoc HEADERS "Content-Type" "text/plain; charset=utf-8") "not found"])))

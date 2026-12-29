@@ -28,14 +28,12 @@ Feature: Approval page — the human sees what the broker stored, and nothing el
       | site   | amazon   |
       | max    | 50       |
 
-  @wip
   Scenario: the page shows the broker's summary for the request
     When the client opens the approval page for "req-1" from origin "https://approve.example:8443"
     Then the page status is 200
     And the page contains "checkout on amazon, at most $50"
     And the page does not contain "pickled-walrus-77"
 
-  @wip
   Scenario: the page loads only its own content and cannot be framed
     When the client opens the approval page for "req-1" from origin "https://approve.example:8443"
     Then the page headers include:
@@ -44,18 +42,15 @@ Feature: Approval page — the human sees what the broker stored, and nothing el
       | X-Content-Type-Options  | nosniff                                    |
       | Cache-Control           | no-store                                   |
 
-  @wip
   Scenario: the page is not served on another port of the same host
     When the client opens the approval page for "req-1" from origin "https://approve.example"
     Then the page status is 404
 
-  @wip
   Scenario: a key approves from the page and the request runs
     When key "stella-phone" approves "req-1" from the approval page
     Then the status of "req-1" is:
       | status | approved |
 
-  @wip
   Scenario: the broker lists its pending requests on Isaac's approval relay
     When the approval source lists pending requests
     Then the approval source returns:
