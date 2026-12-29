@@ -33,7 +33,6 @@ Feature: Browser login — a real browser signs in, and the agent gets the sessi
     And approver key "stella-phone" is registered
     And the broker is running
 
-  @wip
   Scenario: an approved login gives the agent a working session
     Given the agent requested:
       | action | login   |
@@ -45,7 +44,6 @@ Feature: Browser login — a real browser signs in, and the agent gets the sessi
     When the agent collects session "s-1"
     Then the collected session opens "https://logbook.marigold.example/entries" signed in as "cordelia"
 
-  @wip
   Scenario: a site that asks for a one-time code gets it from the vault
     Given the agent requested:
       | action | login |
@@ -54,7 +52,6 @@ Feature: Browser login — a real browser signs in, and the agent gets the sessi
     And the agent collects session "s-1"
     Then the collected session opens "https://helm.marigold.example/bridge" signed in as "cordelia"
 
-  @wip
   Scenario: the password and the code reach the site and never the agent
     Given the agent requested:
       | action | login |
@@ -65,7 +62,6 @@ Feature: Browser login — a real browser signs in, and the agent gets the sessi
     And no agent response contains "pickled-walrus-77"
     And no agent response contains "424242"
 
-  @wip
   Scenario: a sign-in page that leads to another site is never filled
     Given practice site "https://logbook.marigold.example" redirects its sign-in page to "https://logbook.mallory.example"
     And the agent requested:
@@ -77,7 +73,6 @@ Feature: Browser login — a real browser signs in, and the agent gets the sessi
       | result | origin mismatch |
     And practice site "https://logbook.mallory.example" received 0 sign-ins
 
-  @wip
   Scenario: a form embedded from another site is never filled
     Given practice site "https://logbook.marigold.example" embeds its sign-in form from "https://logbook.mallory.example"
     And the agent requested:
@@ -89,7 +84,6 @@ Feature: Browser login — a real browser signs in, and the agent gets the sessi
       | result | execution failed |
     And practice site "https://logbook.mallory.example" received 0 sign-ins
 
-  @wip
   Scenario: a password the site rejects reports failure and leaves no session
     Given these practice sites accept:
       | origin                           | username | password      | one-time-code |
@@ -105,7 +99,6 @@ Feature: Browser login — a real browser signs in, and the agent gets the sessi
     Then the agent response is:
       | error | unknown session |
 
-  @wip
   Scenario: a session is collected once, and holds only the approved site
     Given practice site "https://logbook.marigold.example" also sets a cookie for "https://ads.example"
     And the agent requested:

@@ -89,7 +89,7 @@
    "clojure.main" "-m" "isaac.vault.main"])
 
 (defn- preflight! [{:keys [agent-user approver-user broker-user witness-user approval-origin client-port java classpath tailscale
-                            onepassword]}]
+                            onepassword browser]}]
   (trusted-path! "/private/var/db" false)
   (trusted-path! PLISTS false)
   (when-not (and (every? #(str/starts-with? % "_") [broker-user witness-user])
@@ -101,6 +101,8 @@
                  (not-any? #(Files/exists (path %) NOFOLLOW) (into [BASE] (plists)))
                  (every? #(empty? (user-info %)) [broker-user witness-user])) (fail!))
   (doseq [p [java tailscale (:node-path onepassword) (:script-path onepassword)]] (trusted-path! p true))
+  (when browser
+    (doseq [p [(:node-path browser) (:script-path browser)]] (trusted-path! p true)))
   (doseq [p classpath]
     (when (str/includes? p ":") (fail!))
     (trusted-path! p true))

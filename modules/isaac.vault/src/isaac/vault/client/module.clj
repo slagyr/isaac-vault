@@ -9,6 +9,8 @@
            (java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers)
            (java.nio.channels Channels SocketChannel)
            (java.nio.charset StandardCharsets)
+           (java.nio.file Files OpenOption StandardOpenOption)
+           (java.nio.file.attribute FileAttribute PosixFilePermissions)
            (java.time Duration)))
 
 (def MAX_REPLY_BYTES 65536)
@@ -97,6 +99,33 @@
                 :required ["action" "site"] :additionalProperties false}
    :handler (fn [args]
               (if-let [message (request-message args)] (tool-call socket-path message) "Invalid Vault request"))})
+
+(defn- write-session! [state]
+  (let [permissions (PosixFilePermissions/asFileAttribute (PosixFilePermissions/fromString "rw-------"))
+        path (Files/createTempFile "vault-session-" ".json" (into-array FileAttribute [permissions]))]
+    (try
+      (Files/writeString path (json/generate-string state)
+                         (into-array OpenOption [StandardOpenOption/WRITE StandardOpenOption/TRUNCATE_EXISTING
+                                                 java.nio.file.LinkOption/NOFOLLOW_LINKS]))
+      (str (.toAbsolutePath path))
+      (catch Exception e (Files/deleteIfExists path) (throw e)))))
+
+(defn- collect-session [socket-path id]
+  (try
+    (let [reply (socket-call! socket-path {:op "session" :id id})
+          state (get reply "session")]
+      (if (and (= #{"cookies" "origins"} (set (keys state))) (every? vector? (vals state)))
+        (json/generate-string {:status "session collected" :path (write-session! state)})
+        "Vault session unavailable"))
+    (catch Exception _ "Vault session unavailable")))
+
+(defn session-tool [{:keys [socket-path] :or {socket-path DEFAULT_SOCKET}}]
+  {:description "Collect a Vault login session once. Load the returned private file as browser storage state; do not read or share its contents."
+   :parameters {:type "object" :properties {"id" {:type "string"}} :required ["id"] :additionalProperties false}
+   :handler (fn [{:strs [id]}]
+              (if (and (string? id) (re-matches #"s-[A-Za-z0-9_-]{1,64}" id))
+                (collect-session socket-path id)
+                "Invalid Vault session ID"))})
 
 (defn launch! [id]
   (let [builder (doto (ProcessBuilder. ^java.util.List [LAUNCHER "approve" id]) .inheritIO)]

@@ -5,6 +5,7 @@
             [isaac.vault.grants :as grants]
             [isaac.vault.integrity :as integrity]
             [isaac.vault.request :as request]
+            [isaac.vault.session :as session]
             [isaac.vault.store :as store])
   (:import (java.io Closeable)
            (java.sql Connection)
@@ -15,9 +16,10 @@
 (def DEFAULT_MAX_PENDING 10)
 (def DEFAULT_PER_ACTION_PER_MINUTE 5)
 
-(defrecord Broker [conn lock requests limits recent clock verifier policy mac-key vault executor issue-handle! witness! enrollment]
+(defrecord Broker [conn lock requests limits recent clock verifier policy mac-key vault executor issue-handle! witness! enrollment sessions]
   Closeable
-  (close [_] (locking lock (.close ^Connection conn))))
+  (close [_]
+    (locking lock (.close ^Closeable sessions) (.close ^Connection conn))))
 
 (defn- valid-policy? [[[action site] {:keys [tier lease-seconds ref pin]}]]
   (and (contains? request/ACTIONS action) (request/site? site)
@@ -47,7 +49,8 @@
                 (atom {}) clock verifier policy (aclone ^bytes mac-key) vault executor issue-handle! witness!
                 (when enrollment
                   (enrollment/open conn approval-origin enrollment #(.toEpochMilli ^Instant (clock)) witness!
-                                   (fn [tx id count] (grants/advance-counter! tx mac-key id count)))))
+                                   (fn [tx id count] (grants/advance-counter! tx mac-key id count))))
+                (session/open executor))
       (catch Exception e (.close conn) (throw e)))))
 
 (defn- current-verifier [{:keys [conn verifier enrollment]}]
@@ -92,19 +95,33 @@
 (defn- action-event [{:keys [id action params]} event]
   {:event event :id id :action action :site (:site params)})
 
-(defn- complete! [{:keys [requests vault executor issue-handle!] :as broker} {:keys [id policy] :as row}]
-  (let [{:keys [reason] :as result} (execution/run! vault executor issue-handle!
-                                                   (merge (select-keys row [:action :params])
-                                                          (select-keys policy [:ref :pin])))]
+(defn- finish! [{:keys [requests] :as broker} {:keys [id] :as row} {:keys [reason] :as result}]
+  (transaction! broker
+    #(store/audit! % (if reason (assoc (action-event row :action/failed) :reason reason)
+                         (action-event row :action/executed))))
+  (swap! requests assoc id (merge row (dissoc result :reason))))
+
+(defn- complete! [{:keys [lock requests vault executor issue-handle! sessions] :as broker}
+                  {:keys [id policy] :as row}]
+  (let [published? (volatile! false)
+        retain! (fn [handle context result]
+                  (locking lock
+                    (finish! broker row result)
+                    (session/put! sessions handle context row (now-ms broker))
+                    (vreset! published? true)))
+        result (execution/run! vault executor issue-handle!
+                               (merge (select-keys row [:action :params]) (select-keys policy [:ref :pin])) retain!)]
     (try
-      (transaction! broker
-        #(store/audit! % (if reason (assoc (action-event row :action/failed) :reason reason)
-                             (action-event row :action/executed))))
-      (swap! requests assoc id (merge row (dissoc result :reason)))
+      (when-not @published? (finish! broker row result))
       (:status result)
       (catch Exception _
         (swap! requests assoc id (assoc row :status "failed" :result "execution failed"))
         "failed"))))
+
+(defn collect-session! [{:keys [sessions] :as broker} id]
+  (session/collect! sessions id (now-ms broker)
+                   (fn [{:keys [id params]}]
+                     (transaction! broker #(store/audit! % {:event :session/collected :id id :site (:site params)})))))
 
 (defn- throttle! [broker intent error reason]
   (transaction! broker #(store/audit! % {:event :request/throttled :reason reason

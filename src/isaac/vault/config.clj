@@ -1,6 +1,7 @@
 (ns isaac.vault.config
   (:require [clojure.edn :as edn]
             [clojure.string :as str]
+            [isaac.vault.browser :as browser]
             [isaac.vault.integrity :as integrity]
             [isaac.vault.json :as json]
             [isaac.vault.onepassword :as onepassword])
@@ -40,9 +41,12 @@
   ((requiring-resolve factory)))
 
 (defn load! [file]
-  (let [{:keys [mac-key-file token-file onepassword executor-factory] :as cfg} (read-config! file)
+  (let [{:keys [mac-key-file token-file onepassword executor-factory browser] :as cfg} (read-config! file)
         resolver (onepassword/sdk-resolver onepassword #(str/trim (read-private! token-file)))]
-    (-> (dissoc cfg :onepassword :mac-key-file :token-file :executor-factory)
+    (when (and executor-factory browser) (throw (ex-info "choose one executor" {})))
+    (-> (dissoc cfg :onepassword :mac-key-file :token-file :executor-factory :browser)
         (assoc :mac-key (integrity/decode (str/trim (read-private! mac-key-file)))
                :vault (onepassword/vault (:references onepassword) resolver)
-               :executor (executor! executor-factory)))))
+               :executor (if browser
+                           (browser/executor (assoc browser :private-root (str (.getParent (.toAbsolutePath (Path/of ^String file (make-array String 0)))))))
+                           (executor! executor-factory))))))

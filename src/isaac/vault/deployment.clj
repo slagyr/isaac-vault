@@ -35,7 +35,7 @@
 
 (defn broker-config [settings base code now]
   (let [{:keys [socket admin-socket terminal-socket db token mac-key]} (paths base)]
-    (assoc (select-keys settings [:approval-origin :agent-user :approver-user :client-port :max-pending :per-action-per-minute :onepassword :policy :executor-factory])
+    (assoc (select-keys settings [:approval-origin :agent-user :approver-user :client-port :max-pending :per-action-per-minute :onepassword :policy :executor-factory :browser])
            :mac-key-file mac-key :token-file token :db-path db :socket-path socket
            :socket-agent-acl? true :admin-socket-path admin-socket :terminal-socket-path terminal-socket
            :terminal-approver-acl? true :credentials []
