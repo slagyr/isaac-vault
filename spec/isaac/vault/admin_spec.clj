@@ -26,7 +26,7 @@
   (it "does not contact the broker when the caller is not root or has no terminal"
     (doseq [[root tty] [[false true] [true false]]]
       (should= {:exit 1 :lines ["add-key requires a root terminal"]}
-               (cli/terminal-command! {:root? (constantly root) :terminal? (constantly tty)
+               (cli/admin-command! {:root? (constantly root) :terminal? (constantly tty)
                                        :issue-code! (fn [_] (throw (AssertionError. "unexpected issuance")))}
                                       ["add-key"]))))
 
@@ -35,7 +35,7 @@
           requests (atom [])
           result (atom nil)
           stdout (with-out-str
-                   (reset! result (cli/terminal-command! {:root? (constantly true) :terminal? (constantly true)
+                   (reset! result (cli/admin-command! {:root? (constantly true) :terminal? (constantly true)
                                                           :issue-code! #(do (swap! requests conj %) "issued")
                                                           :terminal-line! #(swap! lines conj %)} ["add-key"])))
           [_ code] (re-matches #"One-time passkey registration code: ([A-Za-z0-9_-]{43})" (first @lines))]
