@@ -1,0 +1,11 @@
+#!/bin/sh
+exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C /usr/bin/ruby --disable=gems,rubyopt -x "$0" "$@"
+#!ruby
+module VaultPackage
+  SHA = /\A[0-9a-fA-F]{40}\z/
+
+  def self.run(host, args)
+    return [1, ['a full 40-character commit SHA is required']] unless args.size == 1 && SHA.match?(args.first)
+    [1, ['run package as root']] unless host.root?
+  end
+end
