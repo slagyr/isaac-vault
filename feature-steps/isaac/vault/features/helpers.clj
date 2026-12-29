@@ -122,6 +122,18 @@
   (let [[action params] (intent table)]
     (agent-call! {:op "request" :action action :params params})))
 
+(defn request-through-tool! [table]
+  (let [[action params] (intent table)
+        args (into {"action" action} (map (fn [[k v]] [(name k) v])) params)
+        result (with-redefs [config-api/resolved-slice (constantly (g/get :origin))
+                             module/socket-call! (fn [_ request]
+                                                   (json/read-json (json/write-json (agent-call! request))))]
+                 ((:handler (module/request-tool {})) args))]
+    (g/assoc! :tool-answer (json/read-json result))))
+
+(defn tool-answer [table]
+  (g/should= (kv table) (into {} (map (fn [[k v]] [(keyword k) v])) (g/get :tool-answer))))
+
 (defn- run-command! [command at-terminal?]
   (let [b (g/get :broker)
         terminal! (fn [data] (daemon/terminal-reply b (g/get :passphrase-file) (json/write-json data)))
@@ -135,6 +147,10 @@
 (defn run-at-terminal! [command] (run-command! command true))
 (defn run-without-terminal! [command] (run-command! command false))
 
+(defn wrong-passphrases! [n id]
+  (type-passphrase! "fixture wrong guess")
+  (dotimes [_ n] (run-at-terminal! (str "isaac-vault approve " id))))
+
 (defn command-output [value]
   (g/should (str/includes? (str/join "\n" (g/get-in [:command-result :lines])) value)))
 
@@ -144,6 +160,17 @@
 
 (defn open-page! [id origin]
   (g/assoc! :page (client-call origin "GET" (str "/approval/" id) nil)))
+
+(defn open-waiting-list! []
+  (g/assoc! :page (client-call (g/get :origin) "GET" "/" nil)))
+
+(defn deny-from-page! [id]
+  (let [origin (g/get :origin)]
+    (open-page! id origin)
+    (let [[status _ html] (g/get :page)
+          [_ action] (re-find #"<form id=\"deny-form\" method=\"post\" action=\"(/deny/req-[0-9]+)\">" html)]
+      (when (and (= 200 status) action (str/includes? html "<button type=\"submit\">Deny</button>"))
+        (g/assoc! :page-result (client-call origin "POST" action nil))))))
 
 (defn approve-from-page! [label id]
   (let [origin (g/get :origin)]

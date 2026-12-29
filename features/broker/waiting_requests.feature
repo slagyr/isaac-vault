@@ -20,7 +20,6 @@ Feature: Waiting requests — the approver finds them, and can say no
     And approver key "stella-phone" is registered
     And the broker is running
 
-  @wip
   Scenario: the list shows what is waiting and nothing that is finished
     Given the agent requested:
       | action | login   |
@@ -42,7 +41,6 @@ Feature: Waiting requests — the approver finds them, and can say no
     And the page contains "/approval/req-2"
     And the page does not contain "req-3"
 
-  @wip
   Scenario: an agent's request answers with the link to approve it
     When the agent asks through Isaac's vault tool:
       | action | login   |
@@ -52,7 +50,6 @@ Feature: Waiting requests — the approver finds them, and can say no
       | status  | pending                                     |
       | approve | https://approve.example:8443/approval/req-1 |
 
-  @wip
   Scenario: denying from the page ends the request and nothing runs
     Given the agent requested:
       | action | login   |
