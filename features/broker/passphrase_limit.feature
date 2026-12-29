@@ -22,7 +22,6 @@ Feature: Passphrase limit — guessing at the terminal is seen and stopped
       | action | login   |
       | site   | logbook |
 
-  @wip
   Scenario: a wrong passphrase is audited without what was typed
     Given the terminal will type "mallory-guess"
     When "isaac-vault approve req-1" is run at a terminal
@@ -32,7 +31,6 @@ Feature: Passphrase limit — guessing at the terminal is seen and stopped
       | :request/refused | req-1 | bad-passphrase |
     And the audit has 0 entries matching "mallory-guess"
 
-  @wip
   Scenario: five wrong in a row lock the terminal, and a passkey still approves
     Given 5 wrong passphrases were typed for "req-1"
     And the terminal will type "teal-otter-sings"
@@ -46,7 +44,6 @@ Feature: Passphrase limit — guessing at the terminal is seen and stopped
       | status | approved                           |
       | result | logged in to logbook (session s-1) |
 
-  @wip
   Scenario: the terminal works again after fifteen minutes, restart or not
     Given 5 wrong passphrases were typed for "req-1"
     And the broker is restarted

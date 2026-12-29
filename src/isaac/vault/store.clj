@@ -34,6 +34,8 @@
                         "site TEXT NOT NULL, state TEXT NOT NULL, body TEXT, tag TEXT)")
                    "CREATE INDEX IF NOT EXISTS grants_by_action ON grants(action,site,state)"
                    "CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY, body TEXT NOT NULL, digest TEXT NOT NULL)"
+                   (str "CREATE TABLE IF NOT EXISTS terminal_attempts (slot INTEGER PRIMARY KEY CHECK (slot = 1), "
+                        "strikes INTEGER NOT NULL, locked_until INTEGER)")
                    (str "CREATE TABLE IF NOT EXISTS approver (slot INTEGER PRIMARY KEY CHECK (slot = 1), "
                         "id TEXT NOT NULL, label TEXT NOT NULL, handle TEXT NOT NULL, cose TEXT NOT NULL, "
                         "revoked INTEGER NOT NULL DEFAULT 0)")]]
@@ -66,6 +68,17 @@
          (try (witness! checkpoint)
               (catch Exception _ (.println System/err "{\"event\":\"audit/publication-failed\"}"))))
        result))))
+
+(defn terminal-attempts [conn]
+  (locking conn
+    (first (query conn ["SELECT strikes, locked_until AS 'locked-until' FROM terminal_attempts WHERE slot = 1"]))))
+
+(defn save-terminal-attempts! [tx strikes locked-until]
+  (execute! tx ["INSERT OR REPLACE INTO terminal_attempts (slot, strikes, locked_until) VALUES (1, ?, ?)"
+                strikes locked-until]))
+
+(defn clear-terminal-attempts! [tx]
+  (execute! tx ["DELETE FROM terminal_attempts WHERE slot = 1"]))
 
 (defn next-id! [conn]
   (execute! conn ["INSERT INTO ids DEFAULT VALUES"])

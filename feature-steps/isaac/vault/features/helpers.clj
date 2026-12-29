@@ -8,6 +8,7 @@
             [isaac.vault.api :as api]
             [isaac.vault.approval :as approval]
             [isaac.vault.authenticator :as auth]
+            [isaac.vault.browser :as browser]
             [isaac.vault.daemon :as daemon]
             [isaac.vault.client.module :as module]
             [isaac.vault.json :as json]
@@ -136,12 +137,13 @@
 
 (defn- run-command! [command at-terminal?]
   (let [b (g/get :broker)
-        terminal! (fn [data] (daemon/terminal-reply b (g/get :passphrase-file) (json/write-json data)))
+        terminal! (fn [data]
+                    (json/read-json (json/write-json (daemon/terminal-reply b (g/get :passphrase-file)
+                                                                           (json/write-json data)))))
         ops {:terminal? #(and at-terminal? (g/get :terminal?))
              :read-passphrase! (fn [_] (char-array (g/get :typed)))
-             :pending! #(:summary (terminal! {:op "pending" :id %}))
-             :approve! (fn [id secret]
-                         (= "approved" (:status (terminal! {:op "approve" :id id :passphrase secret}))))}]
+             :pending! #(terminal! {:op "pending" :id %})
+             :approve! (fn [id secret] (get (terminal! {:op "approve" :id id :passphrase secret}) "status"))}]
     (g/assoc! :command-result (cli/terminal-command! ops (vec (rest (str/split command #" +")))))))
 
 (defn run-at-terminal! [command] (run-command! command true))
@@ -165,12 +167,19 @@
   (g/assoc! :page (client-call (g/get :origin) "GET" "/" nil)))
 
 (defn deny-from-page! [id]
-  (let [origin (g/get :origin)]
-    (open-page! id origin)
-    (let [[status _ html] (g/get :page)
-          [_ action] (re-find #"<form id=\"deny-form\" method=\"post\" action=\"(/deny/req-[0-9]+)\">" html)]
-      (when (and (= 200 status) action (str/includes? html "<button type=\"submit\">Deny</button>"))
-        (g/assoc! :page-result (client-call origin "POST" action nil))))))
+  (let [origin (g/get :origin)
+        path (str "/approval/" id)
+        [status headers html] (client-call origin "GET" path nil)
+        [_ _ script] (client-call origin "GET" "/approval.js" nil)]
+    (when (= 200 status)
+      (let [{:strs [method path proof] request-origin "origin"}
+            (browser/-fixture-call! (browser-fixture/fixture (g/get :working))
+                                    {:op "deny-from-page" :url (str origin path) :headers headers
+                                     :html html :script script})
+            client-headers {"Host" [(.getAuthority (java.net.URI. origin))]
+                            "Origin" (when request-origin [request-origin])}]
+        (g/assoc! :page-result
+                  (daemon/client-response (g/get :broker) origin method path client-headers (constantly proof)))))))
 
 (defn approve-from-page! [label id]
   (let [origin (g/get :origin)]

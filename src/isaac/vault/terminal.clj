@@ -47,16 +47,23 @@
 
 (defn- result [error] (if error {:exit 1 :lines [error]} {:exit 0 :lines []}))
 
+(defn- approval-result [status]
+  (result (case status
+            "approved" nil
+            "locked" "terminal approval is locked"
+            "approval refused")))
+
 (defn approve-command! [{:keys [terminal? read-passphrase! pending! approve!]} id]
   (cond
     (not (request/id? id)) (result "invalid request id")
     (not (terminal?)) (result "approve needs a terminal")
-    :else (if-let [summary (pending! id)]
-            (let [^chars secret (read-passphrase! (str summary " — approver passphrase: "))]
-              (try
-                (result (when-not (and secret (approve! id (String. secret))) "approval refused"))
-                (finally (when secret (Arrays/fill secret (char 0))))))
-            (result "approval refused"))))
+    :else (let [{:strs [summary status]} (pending! id)]
+            (if summary
+              (let [^chars secret (read-passphrase! (str summary " — approver passphrase: "))]
+                (try
+                  (approval-result (when secret (approve! id (String. secret))))
+                  (finally (when secret (Arrays/fill secret (char 0))))))
+              (approval-result status)))))
 
 (defn set-command! [{:keys [root? terminal? read-passphrase! set-passphrase!]}]
   (if-not (and (root?) (terminal?))

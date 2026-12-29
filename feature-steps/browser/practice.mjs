@@ -49,10 +49,29 @@ async function fixtures(sites, signIns, route) {
 const routeFixture = (context, {sites = {}, 'sign-ins': signIns} = {}) =>
   context.route('**/*', route => fixtures(sites, signIns, route));
 
-await run({routeFixture, fixtureOp: async (chromium, {op, fixture, session, url}) => {
-  if (op !== 'inspect-session') throw new Error();
+async function denyFromPage(page, {url, html, script, headers}) {
+  const root = new URL(url).origin;
+  await page.route('**/*', route => {
+    switch (route.request().url()) {
+      case url: return route.fulfill({body: html, headers});
+      case `${root}/approval.js`: return route.fulfill({body: script, contentType: 'text/javascript'});
+      default: return route.fulfill({json: {status: 'denied'}});
+    }
+  });
+  await page.goto(url);
+  const [request] = await Promise.all([
+    page.waitForRequest(req => req.method() === 'POST', {timeout: 3000}),
+    page.getByRole('button', {name: 'Deny', exact: true}).click({timeout: 3000}),
+  ]);
+  return {method: request.method(), path: new URL(request.url()).pathname,
+    origin: await request.headerValue('origin'), proof: request.postData()};
+}
+
+await run({routeFixture, fixtureOp: async (chromium, {op, fixture, session, url, ...args}) => {
   const browser = await chromium.launch({headless: true, chromiumSandbox: true});
   try {
+    if (op === 'deny-from-page') return await denyFromPage(await browser.newPage(), {url, ...args});
+    if (op !== 'inspect-session') throw new Error();
     const context = await browser.newContext({storageState: session, serviceWorkers: 'block'});
     await routeFixture(context, fixture);
     const page = await context.newPage();

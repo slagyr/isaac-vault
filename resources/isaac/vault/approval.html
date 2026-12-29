@@ -11,10 +11,9 @@
   <h1>Isaac Vault approval</h1>
   <p><strong>{{summary}}</strong></p>
   <p>Request <code id="request-id">{{id}}</code> · Expires <time datetime="{{expires}}">{{expires}}</time></p>
-  <form id="deny-form" method="post" action="/deny/{{id}}">
-    <button type="button" id="approve" disabled>Approve with passkey</button>
-    <button type="submit">Deny</button>
-  </form>
+  <button type="button" id="approve" disabled>Approve with passkey</button>
+  <button type="button" id="deny" disabled>Deny</button>
+  <p><a href="/">Waiting requests</a></p>
   <p role="status" id="status"></p>
 </main>
 </body>
