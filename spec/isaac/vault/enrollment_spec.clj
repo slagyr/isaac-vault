@@ -93,6 +93,18 @@
         (should (sut/revoke! @conn "stella-phone"))
         (should-be-nil (sut/begin! @ceremony BACKUP "spare"))))
 
+    (it "allows only one of two simultaneous finishes to register"
+      (sut/issue-backup! @ceremony (integrity/hash-edn BACKUP))
+      (let [ceremony @ceremony
+            attestation (proof @tablet (sut/begin! ceremony BACKUP "stella-tablet"))
+            start (promise)
+            finish #(future @start (sut/finish! ceremony BACKUP attestation))
+            a (finish)
+            b (finish)]
+        (deliver start true)
+        (should= ["refused" "registered"] (sort [(deref a 5000 "timeout") (deref b 5000 "timeout")]))
+        (should= 2 (count (store/active-keys @conn)))))
+
     (it "does not keep a backup authorization across broker restarts"
       (sut/issue-backup! @ceremony (integrity/hash-edn BACKUP))
       (let [reopened (sut/open @conn ORIGIN {:code-hash (integrity/hash-edn CODE) :expires 600000} (constantly 0))]
