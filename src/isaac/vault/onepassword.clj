@@ -5,29 +5,45 @@
            (java.nio.file Files Path)
            (java.util.concurrent Callable Executors TimeUnit)))
 
-(def FIELDS #{:username :password :card-number :expiration :cvv})
+(def FIELDS #{:username :password :one-time-code :card-number :expiration :cvv})
 (def TIMEOUT_SECONDS 20)
 
 (defn- failure [] (ex-info "vault read failed" {}))
 
+(defn- code-reference [ref]
+  (when (string? ref)
+    (when-let [[_ base] (re-matches #"(op://[^?\r\n]+)(?:\?attribute=otp)?" ref)]
+      (str base "?attribute=otp"))))
+
+(defn- resolve-fields! [resolve! fields]
+  (try
+    (let [secrets (resolve! fields)]
+      (if (and (map? secrets) (= (set (keys fields)) (set (keys secrets)))
+               (every? #(and (string? %) (not-empty %)) (vals secrets))
+               (or (not (contains? secrets :one-time-code))
+                   (re-matches #"[0-9]+" (:one-time-code secrets))))
+        secrets (throw (failure))))
+    (catch Exception _ (throw (failure)))))
+
 (defn vault
-  "Only broker-configured aliases can be read. Field refs and values never enter an agent response."
+  "Only configured aliases can be read. An optional key set selects the fields for this fill stage."
   [references resolve!]
   (when-not (and (map? references)
                  (every? (fn [[alias fields]]
                            (and (string? alias) (not-empty alias) (map? fields) (seq fields)
                                 (every? FIELDS (keys fields))
-                                (every? #(and (string? %) (re-matches #"op://[^\r\n]+" %)) (vals fields))))
+                                (every? #(and (string? %) (re-matches #"op://[^\r\n]+" %)) (vals fields))
+                                (or (not (contains? fields :one-time-code))
+                                    (code-reference (:one-time-code fields)))))
                          references))
     (throw (ex-info "invalid vault references" {})))
-  (fn [ref]
-    (when-let [fields (get references ref)]
-      (try
-        (let [secrets (resolve! fields)]
-          (if (and (map? secrets) (= (set (keys fields)) (set (keys secrets)))
-                   (every? #(and (string? %) (not-empty %)) (vals secrets)))
-            secrets (throw (failure))))
-        (catch Exception _ (throw (failure)))))))
+  (let [references (update-vals references #(cond-> % (:one-time-code %) (update :one-time-code code-reference)))]
+    (fn read-secret!
+      ([ref] (when-let [fields (get references ref)] (read-secret! ref (keys fields))))
+      ([ref requested]
+       (let [fields (select-keys (get references ref) requested)]
+         (when-not (and (seq fields) (= (set requested) (set (keys fields)))) (throw (failure)))
+         (resolve-fields! resolve! fields))))))
 
 (defn- absolute-path [value]
   (let [p (Path/of ^String value (make-array String 0))]

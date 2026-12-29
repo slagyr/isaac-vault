@@ -14,4 +14,17 @@
   (it "does not trust incomplete credential payloads"
     (let [vault (sut/vault {"fruit-login" {:password "op://private/fruit/password"}} (constantly {}))]
       (should-throw clojure.lang.ExceptionInfo "vault read failed" (vault "fruit-login"))))
+  (it "resolves a fresh one-time code on every read"
+    (let [reads (atom [])
+          vault (sut/vault {"fruit-login" {:one-time-code "op://private/fruit/code"}}
+                           (fn [fields]
+                             (swap! reads conj fields)
+                             {:one-time-code (str (count @reads))}))]
+      (should= {:one-time-code "1"} (vault "fruit-login"))
+      (should= {:one-time-code "2"} (vault "fruit-login"))
+      (should= (repeat 2 {:one-time-code "op://private/fruit/code?attribute=otp"}) @reads)))
+
+  (it "does not accept a code reference that requests the seed"
+    (should-throw clojure.lang.ExceptionInfo "invalid vault references"
+                  (sut/vault {"fruit-login" {:one-time-code "op://private/fruit/code?attribute=otpseed"}} identity)))
   )
