@@ -1,5 +1,5 @@
 // Runs only inside the broker's private Playwright worker. No page output is returned.
-const TIMEOUT = 5000;
+const PAGE_TIMEOUT = 15000;
 const refuse = () => { throw new Error('execution failed'); };
 export const urlOrigin = url => new URL(url).origin;
 
@@ -97,9 +97,9 @@ export function login(page, context, pin, site) {
     index++;
     if (index < stages.length) {
       const next = stages[index];
-      await page.waitForFunction(selector => !!document.querySelector(selector), Object.values(next.fields)[0], {timeout: TIMEOUT});
+      await page.waitForFunction(selector => !!document.querySelector(selector), Object.values(next.fields)[0], {timeout: PAGE_TIMEOUT});
     } else {
-      await page.locator(site.success).waitFor({state: 'visible', timeout: TIMEOUT});
+      await page.locator(site.success).waitFor({state: 'visible', timeout: PAGE_TIMEOUT});
       requireOrigin(page.mainFrame(), pin);
       succeeded = true;
     }

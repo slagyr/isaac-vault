@@ -11,7 +11,8 @@
            (java.nio.file.attribute FileAttribute PosixFilePermissions)
            (java.util.concurrent Callable FutureTask TimeUnit)))
 
-(def IO_TIMEOUT_SECONDS 12)
+;; Leave headroom for Chromium launch (5s) plus the page wait (15s) in one exchange.
+(def IO_TIMEOUT_SECONDS 30)
 (def PRIVATE (PosixFilePermissions/fromString "rwx------"))
 (def NO-FOLLOW (into-array LinkOption [LinkOption/NOFOLLOW_LINKS]))
 

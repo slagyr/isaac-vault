@@ -3,7 +3,8 @@ import {login, urlOrigin} from './login.mjs';
 import {fileURLToPath} from 'node:url';
 
 const MAX_FRAME = 65536;
-const TIMEOUT = 5000;
+const LAUNCH_TIMEOUT = 5000;
+const PAGE_TIMEOUT = 15000;
 
 async function* messages(input) {
   let pending = Buffer.alloc(0);
@@ -45,12 +46,12 @@ export async function run({routeFixture, fixtureOp} = {}) {
           if (browser) throw new Error();
           const {pin, site} = message;
           const url = loginUrl(pin, site.path);
-          browser = await chromium.launch({headless: true, chromiumSandbox: true, timeout: TIMEOUT});
+          browser = await chromium.launch({headless: true, chromiumSandbox: true, timeout: LAUNCH_TIMEOUT});
           const context = await browser.newContext({acceptDownloads: false, serviceWorkers: 'block'});
           if (routeFixture) await routeFixture(context, message.fixture);
           const page = await context.newPage();
           flow = login(page, context, pin, site);
-          const response = await page.goto(url, {waitUntil: 'domcontentloaded', timeout: TIMEOUT});
+          const response = await page.goto(url, {waitUntil: 'domcontentloaded', timeout: PAGE_TIMEOUT});
           const origin = urlOrigin(page.url());
           if (origin === pin && !response?.ok()) throw new Error();
           await reply({origin});
