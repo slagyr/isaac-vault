@@ -3,7 +3,8 @@
   (:require [isaac.vault.broker :as broker]
             [isaac.vault.enrollment :as enrollment]
             [isaac.vault.json :as json]
-            [isaac.vault.request :as request]))
+            [isaac.vault.request :as request]
+            [isaac.vault.session :as session]))
 
 (def PARAMS {"site" :site "max" :max})
 (def INVALID {:error "invalid request"})
@@ -24,6 +25,8 @@
                     (broker/request! broker action (params-map params)) INVALID)
         "status" (if (and (= #{"op" "id"} (set (keys payload))) (request/id? id))
                    (broker/status broker id) INVALID)
+        "session" (if (and (= #{"op" "id"} (set (keys payload))) (session/id? id))
+                    (broker/collect-session! broker id) INVALID)
         INVALID))
     (catch Exception _ UNAVAILABLE)))
 
