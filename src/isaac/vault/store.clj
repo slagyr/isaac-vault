@@ -24,25 +24,6 @@
           (recur (conj! rows (zipmap columns (map-indexed (fn [i _] (.getObject rs (inc i))) columns))))
           (persistent! rows))))))
 
-(defn open! ^Connection [path]
-  (let [conn (DriverManager/getConnection (str "jdbc:sqlite:" path))]
-    (try
-      (query conn ["PRAGMA busy_timeout = 5000"])
-      (doseq [sql ["CREATE TABLE IF NOT EXISTS ids (seq INTEGER PRIMARY KEY AUTOINCREMENT)"
-                   "CREATE TABLE IF NOT EXISTS counters (credential TEXT PRIMARY KEY, count INTEGER NOT NULL, tag TEXT)"
-                   (str "CREATE TABLE IF NOT EXISTS grants (id TEXT PRIMARY KEY, action TEXT NOT NULL, "
-                        "site TEXT NOT NULL, state TEXT NOT NULL, body TEXT, tag TEXT)")
-                   "CREATE INDEX IF NOT EXISTS grants_by_action ON grants(action,site,state)"
-                   "CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY, body TEXT NOT NULL, digest TEXT NOT NULL)"
-                   (str "CREATE TABLE IF NOT EXISTS terminal_attempts (slot INTEGER PRIMARY KEY CHECK (slot = 1), "
-                        "strikes INTEGER NOT NULL, locked_until INTEGER)")
-                   (str "CREATE TABLE IF NOT EXISTS approver (slot INTEGER PRIMARY KEY CHECK (slot = 1), "
-                        "id TEXT NOT NULL, label TEXT NOT NULL, handle TEXT NOT NULL, cose TEXT NOT NULL, "
-                        "revoked INTEGER NOT NULL DEFAULT 0)")]]
-        (execute! conn [sql]))
-      conn
-      (catch Exception e (.close conn) (throw e)))))
-
 (defn open-audit! ^Connection [path]
   (let [config (doto (SQLiteConfig.) (.setReadOnly true))]
     (.createConnection config (str "jdbc:sqlite:" path))))
@@ -68,6 +49,37 @@
          (try (witness! checkpoint)
               (catch Exception _ (.println System/err "{\"event\":\"audit/publication-failed\"}"))))
        result))))
+
+(defn- create-approvers! [conn]
+  (execute! conn [(str "CREATE TABLE IF NOT EXISTS approver (id TEXT PRIMARY KEY NOT NULL, "
+                       "label TEXT NOT NULL, handle TEXT NOT NULL, cose TEXT NOT NULL, "
+                       "revoked INTEGER NOT NULL DEFAULT 0)")]))
+
+(defn- migrate-approvers! [conn]
+  (when (some #(= "slot" (:name %)) (query conn ["PRAGMA table_info(approver)"]))
+    (execute! conn ["ALTER TABLE approver RENAME TO approver_legacy"])
+    (create-approvers! conn)
+    (execute! conn [(str "INSERT INTO approver (id,label,handle,cose,revoked) "
+                         "SELECT id,label,handle,cose,revoked FROM approver_legacy")])
+    (execute! conn ["DROP TABLE approver_legacy"]))
+  (create-approvers! conn))
+
+(defn open! ^Connection [path]
+  (let [conn (DriverManager/getConnection (str "jdbc:sqlite:" path))]
+    (try
+      (query conn ["PRAGMA busy_timeout = 5000"])
+      (doseq [sql ["CREATE TABLE IF NOT EXISTS ids (seq INTEGER PRIMARY KEY AUTOINCREMENT)"
+                   "CREATE TABLE IF NOT EXISTS counters (credential TEXT PRIMARY KEY, count INTEGER NOT NULL, tag TEXT)"
+                   (str "CREATE TABLE IF NOT EXISTS grants (id TEXT PRIMARY KEY, action TEXT NOT NULL, "
+                        "site TEXT NOT NULL, state TEXT NOT NULL, body TEXT, tag TEXT)")
+                   "CREATE INDEX IF NOT EXISTS grants_by_action ON grants(action,site,state)"
+                   "CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY, body TEXT NOT NULL, digest TEXT NOT NULL)"
+                   (str "CREATE TABLE IF NOT EXISTS terminal_attempts (slot INTEGER PRIMARY KEY CHECK (slot = 1), "
+                        "strikes INTEGER NOT NULL, locked_until INTEGER)")]]
+        (execute! conn [sql]))
+      (transaction! conn migrate-approvers!)
+      conn
+      (catch Exception e (.close conn) (throw e)))))
 
 (defn terminal-attempts [conn]
   (locking conn
@@ -123,8 +135,13 @@
   (locking conn (query conn ["SELECT id, label, handle AS 'user-handle', cose FROM approver WHERE revoked = 0"])))
 
 (defn enroll-key! [conn {:keys [id label user-handle cose]}]
-  (pos? (execute! conn ["INSERT OR IGNORE INTO approver (slot,id,label,handle,cose) VALUES (1,?,?,?,?)"
-                        id label user-handle cose])))
+  ;; Keep revoked credential IDs retired. Among active keys, a revocation selector
+  ;; must never match two rows, even if a label happens to equal a credential ID.
+  (pos? (execute! conn [(str "INSERT OR IGNORE INTO approver (id,label,handle,cose) SELECT ?,?,?,? "
+                             "WHERE (SELECT COUNT(*) FROM approver WHERE revoked = 0) < 2 "
+                             "AND NOT EXISTS (SELECT 1 FROM approver WHERE revoked = 0 "
+                             "AND (label IN (?,?) OR id = ?))")
+                        id label user-handle cose label id label])))
 
 (defn revoke-key! [conn key-id]
   (pos? (execute! conn ["UPDATE approver SET revoked = 1 WHERE revoked = 0 AND (id = ? OR label = ?)" key-id key-id])))
