@@ -12,6 +12,8 @@
            (java.time Instant)))
 
 (def REQUEST_LIFETIME_MS 300000)
+(def TERMINAL_STRIKE_LIMIT 5)
+(def TERMINAL_LOCK_MS (* 15 60 1000))
 (def RATE_WINDOW_MS 60000)
 (def DEFAULT_MAX_PENDING 10)
 (def DEFAULT_PER_ACTION_PER_MINUTE 5)
@@ -190,16 +192,44 @@
                         (when claimed (swap! requests assoc id claimed) claimed))))]
     (if execution (do (complete! broker execution) "approved") "refused")))
 
+(defn- terminal-locked? [now {:keys [locked-until]}]
+  (and locked-until (< now locked-until)))
+
+(defn terminal-prompt [{:keys [conn] :as broker} id]
+  (cond
+    (terminal-locked? (now-ms broker) (store/terminal-attempts conn)) {:status "locked"}
+    :else (if-let [row (pending-request broker id)]
+            (select-keys row [:summary])
+            {:error "unknown request"})))
+
+(defn- authorize-terminal! [tx broker id row verify!]
+  (let [now (now-ms broker)
+        {:keys [strikes locked-until] :as attempts} (store/terminal-attempts tx)]
+    (cond
+      (terminal-locked? now attempts) "locked"
+      (not (pending? now row)) "refused"
+      (not (verify!))
+      (let [strikes (inc (if locked-until 0 (or strikes 0)))
+            lock-until (when (= TERMINAL_STRIKE_LIMIT strikes) (+ (now-ms broker) TERMINAL_LOCK_MS))]
+        (store/save-terminal-attempts! tx strikes lock-until)
+        (refuse! tx id "bad-passphrase")
+        (if lock-until "locked" "refused"))
+      :else
+      (do
+        (store/clear-terminal-attempts! tx)
+        (if (pending? (now-ms broker) row)
+          (do (store/audit! tx (assoc (action-event row :request/approved) :key "terminal"))
+              (assoc row :status "executing"))
+          "refused")))))
+
 (defn approve-terminal! [{:keys [lock requests] :as broker} id verify!]
-  (let [claimed (locking lock
-                  (let [row (get @requests id)]
-                    (when (and (pending? (now-ms broker) row) (verify!) (pending? (now-ms broker) row))
-                      (let [claimed (assoc row :status "executing")]
-                        (transaction! broker #(store/audit! % (assoc (action-event row :request/approved) :key "terminal")))
-                        (swap! requests assoc id claimed)
-                        claimed))))]
+  (let [outcome (locking lock
+                  (let [row (get @requests id)
+                        outcome (transaction! broker #(authorize-terminal! % broker id row verify!))]
+                    (when (map? outcome) (swap! requests assoc id outcome))
+                    outcome))]
     ;; No assertion exists to re-verify on grant reuse; terminal approval authorizes this request only.
-    (if claimed (do (complete! broker claimed) "approved") "refused")))
+    (if (map? outcome) (do (complete! broker outcome) "approved") outcome)))
 
 (defn deny! [{:keys [lock requests] :as broker} id]
   (locking lock

@@ -96,9 +96,11 @@ this through Isaac's agent process.
 
 ## Approve a request
 
-* On a phone connected to the tailnet, open `/approval/REQ-ID` at the exact
-  configured HTTPS origin. Confirm the broker's action and parameters, then tap
-  **Approve with passkey**. Only the broker's own content may be served there.
+* On a phone connected to the tailnet, open `/` at the exact configured HTTPS
+  approval origin. It lists only waiting requests, with broker-written summaries
+  linking to `/approval/REQ-ID`. Confirm the action and parameters, then tap
+  **Approve with passkey** or **Deny**. Denying needs no passkey and never runs
+  the action. Only the broker's own content may be served there.
   Keep TLS termination on the dedicated Tailscale Serve port, preserve the
   original `Host` including the port, and never route this backend from Funnel.
 * At a trusted local or SSH terminal on the broker host, run
@@ -109,6 +111,11 @@ this through Isaac's agent process.
   passphrase out of the agent's reach. This approves only that request, even for
   lease or standing policies; reusable grants require a verifiable passkey
   assertion. Accepted approval does not guarantee execution succeeded.
+  Wrong guesses are audited as `:request/refused` with reason `bad-passphrase`,
+  never with the typed value. Five consecutive wrong guesses across all requests
+  lock terminal approval for 15 minutes. Strikes and the lock survive a broker
+  restart. A correct terminal passphrase or the end of the lock resets the
+  count; passkey approval still works throughout.
 
 ### Isaac client module
 
@@ -122,7 +129,9 @@ summaries under `vault`; the approval relay accepts WebAuthn assertion JSON,
 terminal command on the same host; Isaac's remote CLI cannot run it. For the
 agent, allow `:vault/request`, `:vault/status`, and `:vault/session` in the
 crew's tool policy to expose `vault__request`, `vault__status`, and
-`vault__session`. These tools cannot approve. To override the socket path,
+`vault__session`. These tools cannot approve. For a pending request,
+`vault__request` returns an `approve` link alongside the request ID when an
+exact HTTPS approval origin is configured. To override the socket path,
 set `:socket-path` in their respective entries under `:tools` in Isaac's config.
 
 Pass the approved login's `s-…` handle to `vault__session` within five minutes.
@@ -209,8 +218,9 @@ using real credentials. See [the threat model](THREAT_MODEL.md) for residuals.
   codes are not part of the API.
 * **Client:** `GET /pending`, `GET /challenge/{id}` for WebAuthn get options,
   `POST /approve/{id}` with the browser's assertion JSON, and `POST /deny/{id}`.
-  `GET /approval/{id}` serves a pending request at the configured approval origin;
-  expired or resolved requests no longer have an approval page.
+  `GET /` and `GET /approval/{id}` serve the waiting list and a pending request
+  at the configured approval origin, with the same no-store and frame-blocking
+  headers. Expired or resolved requests no longer have an approval page.
   With setup enrollment enabled, `GET /enroll` serves the local bootstrap page
   and `POST /register/options` / `POST /register` require the one-time terminal
   code. Enrollment is never available on the agent socket. Approval and execution are separate:

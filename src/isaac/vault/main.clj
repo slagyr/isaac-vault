@@ -65,8 +65,9 @@
         {:keys [admin-socket terminal-socket]} (deployment/paths macos/BASE)]
     {:root? macos/root? :terminal? #(boolean @tty)
      :read-passphrase! #(.readPassword ^java.io.Console @tty ^String % (object-array 0))
-     :pending! #(get (socket-call! terminal-socket {:op "pending" :id %}) "summary")
-     :approve! (fn [id secret] (= "approved" (get (socket-call! terminal-socket {:op "approve" :id id :passphrase secret}) "status")))
+     :pending! #(socket-call! terminal-socket {:op "pending" :id %})
+     :approve! (fn [id secret]
+                 (get (socket-call! terminal-socket {:op "approve" :id id :passphrase secret}) "status"))
      :set-passphrase! #(true? (get (socket-call! admin-socket {:op "set-passphrase" :passphrase %}) "ok"))}))
 
 (defn- stderr! [data] (.println System/err (json/write-json data)))

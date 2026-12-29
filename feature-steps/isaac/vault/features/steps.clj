@@ -58,3 +58,9 @@
 (defthen "the page headers include:" helpers/page-headers)
 (defwhen "the approval source lists pending requests" helpers/approval-source-pending!)
 (defthen "the approval source returns:" helpers/approval-source-returns)
+
+(defgiven "{n:int} wrong passphrases were typed for \"{id:string}\"" helpers/wrong-passphrases!)
+(defwhen "the client opens the list of waiting requests" helpers/open-waiting-list!)
+(defwhen "the agent asks through Isaac's vault tool:" helpers/request-through-tool!)
+(defwhen "the client denies \"{id:string}\" from the approval page" helpers/deny-from-page!)
+(defthen "the tool answer has:" helpers/tool-answer)

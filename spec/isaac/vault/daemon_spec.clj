@@ -146,6 +146,31 @@
       (should= 404 (respond {"Host" ["approval.example:8443"] "Origin" ["https://approval.example"]}))
       (should= 404 (respond {"Host" ["approval.example:8443" "approval.example:8443"]})))))
 
+(describe "Waiting requests page"
+  (it "serves the same headers as approval HTML, including on a navigation with no Origin"
+    (with-redefs [broker/pending (constantly [])
+                  broker/pending-request (constantly {:summary "log in to orchard" :expires "2026-12-29T12:05:00Z"})]
+      (let [headers {"Host" ["approval.example:8443"]}
+            get! #(sut/client-response nil ORIGIN "GET" % headers (constantly nil))
+            [status list-headers html] (get! "/")]
+        (should= 200 status)
+        (should= (second (get! "/approval/req-1")) list-headers)
+        (should-contain "No requests are waiting" html))))
+
+  (it "does not serve the list for a mismatched or ambiguous authority or Origin"
+    (let [respond #(first (sut/client-response nil ORIGIN "GET" "/" % (constantly nil)))]
+      (doseq [headers [{}
+                       {"Host" ["approval.example"]}
+                       {"Host" ["approval.example:8443" "approval.example:8443"]}
+                       {"Host" ["approval.example:8443"] "Origin" ["https://approval.example"]}
+                       {"Host" ["approval.example:8443"] "Origin" [ORIGIN ORIGIN]}]]
+        (should= 404 (respond headers)))))
+
+  (it "escapes the broker summary as list text"
+    (with-redefs [broker/pending (constantly [{:id "req-1" :summary "checkout on <orchard> & farm"}])]
+      (let [[_ _ html] (sut/client-response nil ORIGIN "GET" "/" {"Host" ["approval.example:8443"]} (constantly nil))]
+        (should-contain "checkout on &lt;orchard&gt; &amp; farm" html)))))
+
 (describe "Administration socket"
   (it "does not accept a revocation from an unprivileged peer"
     (with-daemon {:admin-socket-path :sibling}

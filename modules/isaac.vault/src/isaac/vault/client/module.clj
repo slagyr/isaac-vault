@@ -59,10 +59,10 @@
         (when-not (and (= 200 status) (= "denied" (get body "status")))
           (throw (ex-info "denial refused" {})))))))
 
-(defn approval-source []
-  (let [origin (https-origin! (config/resolved-slice [:vault :approval-origin]
-                                                     {:root (root/current-root) :fs (nexus/get :fs)}))]
-    (source (partial -http-call! origin))))
+(defn- approval-origin! []
+  (https-origin! (config/resolved-slice [:vault :approval-origin] {:root (root/current-root) :fs (nexus/get :fs)})))
+
+(defn approval-source [] (source (partial -http-call! (approval-origin!))))
 
 (defn socket-call! [^String path request]
   (with-open [socket (SocketChannel/open StandardProtocolFamily/UNIX)]
@@ -72,9 +72,17 @@
       (when (> (alength data) MAX_REPLY_BYTES) (throw (ex-info "invalid broker reply" {})))
       (json/parse-string (String. data StandardCharsets/UTF_8)))))
 
+(defn- approval-link [{:strs [id status]}]
+  (when (and (= "pending" status) (request-id? id))
+    (try (str (approval-origin!) (request-path "approval" id))
+         (catch Exception _ nil))))
+
 (defn- tool-call [socket-path message]
-  (try (json/generate-string (select-keys (socket-call! socket-path message) ["id" "status" "result" "error"]))
-       (catch Exception _ "Vault broker unavailable")))
+  (try
+    (let [reply (select-keys (socket-call! socket-path message) ["id" "status" "result" "error"])
+          link (when (= "request" (:op message)) (approval-link reply))]
+      (json/generate-string (cond-> reply link (assoc "approve" link))))
+    (catch Exception _ "Vault broker unavailable")))
 
 (defn status-tool [{:keys [socket-path] :or {socket-path DEFAULT_SOCKET}}]
   {:description "Read the broker status of a Vault request; cannot approve or run it."

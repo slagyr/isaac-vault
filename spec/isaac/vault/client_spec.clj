@@ -1,6 +1,7 @@
 (ns isaac.vault.client-spec
   (:require [isaac.agent.approval.source :as source]
             [isaac.foundation.cli.api :as cli]
+            [isaac.foundation.config.api :as config]
             [isaac.vault.client.module :as sut]
             [speclj.core :refer :all]))
 
@@ -32,11 +33,29 @@
                   (should= ["/fixture/vault.sock" {:op "request" :action "checkout" :params {:site "orchard" :max 10}}]
                            [socket request])
                   {"id" "req-19" "status" "pending"})]
-      (with-redefs [sut/socket-call! call!]
+      (with-redefs [sut/socket-call! call!
+                    config/resolved-slice (constantly "https://approve.example:8443")]
         (let [submit! (:handler (sut/request-tool {:socket-path "/fixture/vault.sock"}))]
           (should= "Invalid Vault request" (submit! {"action" "login" "site" "orchard" "proof" "unexpected"}))
-          (should= "{\"id\":\"req-19\",\"status\":\"pending\"}"
+          (should= (str "{\"id\":\"req-19\",\"status\":\"pending\","
+                        "\"approve\":\"https://approve.example:8443/approval/req-19\"}")
                    (submit! {"action" "checkout" "site" "orchard" "max" 10}))))))
+
+  (it "adds no link to an already approved request"
+    (with-redefs [sut/socket-call! (constantly {"id" "req-19" "status" "approved"})
+                  config/resolved-slice (constantly "https://approve.example:8443")]
+      (should= "{\"id\":\"req-19\",\"status\":\"approved\"}"
+               ((:handler (sut/request-tool {})) {"action" "login" "site" "orchard"}))))
+
+  (it "does not link to an untrusted origin or use an invalid ID as a path"
+    (let [submit! (:handler (sut/request-tool {}))
+          args {"action" "login" "site" "orchard"}]
+      (with-redefs [sut/socket-call! (constantly {"id" "req-19" "status" "pending"})
+                    config/resolved-slice (constantly "https://approve.example:8443/other")]
+        (should-not-contain "approve" (submit! args)))
+      (with-redefs [sut/socket-call! (constantly {"id" "../req-19" "status" "pending"})
+                    config/resolved-slice (constantly "https://approve.example:8443")]
+        (should-not-contain "approve" (submit! args)))))
 
   (it "does not launch the terminal command with any extra argument"
     (with-redefs [sut/launch! (fn [& _] (throw (AssertionError. "unexpected launch")))]

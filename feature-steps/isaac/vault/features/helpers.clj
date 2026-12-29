@@ -8,6 +8,7 @@
             [isaac.vault.api :as api]
             [isaac.vault.approval :as approval]
             [isaac.vault.authenticator :as auth]
+            [isaac.vault.browser :as browser]
             [isaac.vault.daemon :as daemon]
             [isaac.vault.client.module :as module]
             [isaac.vault.json :as json]
@@ -122,18 +123,35 @@
   (let [[action params] (intent table)]
     (agent-call! {:op "request" :action action :params params})))
 
+(defn request-through-tool! [table]
+  (let [[action params] (intent table)
+        args (into {"action" action} (map (fn [[k v]] [(name k) v])) params)
+        result (with-redefs [config-api/resolved-slice (constantly (g/get :origin))
+                             module/socket-call! (fn [_ request]
+                                                   (json/read-json (json/write-json (agent-call! request))))]
+                 ((:handler (module/request-tool {})) args))]
+    (g/assoc! :tool-answer (json/read-json result))))
+
+(defn tool-answer [table]
+  (g/should= (kv table) (into {} (map (fn [[k v]] [(keyword k) v])) (g/get :tool-answer))))
+
 (defn- run-command! [command at-terminal?]
   (let [b (g/get :broker)
-        terminal! (fn [data] (daemon/terminal-reply b (g/get :passphrase-file) (json/write-json data)))
+        terminal! (fn [data]
+                    (json/read-json (json/write-json (daemon/terminal-reply b (g/get :passphrase-file)
+                                                                           (json/write-json data)))))
         ops {:terminal? #(and at-terminal? (g/get :terminal?))
              :read-passphrase! (fn [_] (char-array (g/get :typed)))
-             :pending! #(:summary (terminal! {:op "pending" :id %}))
-             :approve! (fn [id secret]
-                         (= "approved" (:status (terminal! {:op "approve" :id id :passphrase secret}))))}]
+             :pending! #(terminal! {:op "pending" :id %})
+             :approve! (fn [id secret] (get (terminal! {:op "approve" :id id :passphrase secret}) "status"))}]
     (g/assoc! :command-result (cli/terminal-command! ops (vec (rest (str/split command #" +")))))))
 
 (defn run-at-terminal! [command] (run-command! command true))
 (defn run-without-terminal! [command] (run-command! command false))
+
+(defn wrong-passphrases! [n id]
+  (type-passphrase! "fixture wrong guess")
+  (dotimes [_ n] (run-at-terminal! (str "isaac-vault approve " id))))
 
 (defn command-output [value]
   (g/should (str/includes? (str/join "\n" (g/get-in [:command-result :lines])) value)))
@@ -144,6 +162,24 @@
 
 (defn open-page! [id origin]
   (g/assoc! :page (client-call origin "GET" (str "/approval/" id) nil)))
+
+(defn open-waiting-list! []
+  (g/assoc! :page (client-call (g/get :origin) "GET" "/" nil)))
+
+(defn deny-from-page! [id]
+  (let [origin (g/get :origin)
+        path (str "/approval/" id)
+        [status headers html] (client-call origin "GET" path nil)
+        [_ _ script] (client-call origin "GET" "/approval.js" nil)]
+    (when (= 200 status)
+      (let [{:strs [method path proof] request-origin "origin"}
+            (browser/-fixture-call! (browser-fixture/fixture (g/get :working))
+                                    {:op "deny-from-page" :url (str origin path) :headers headers
+                                     :html html :script script})
+            client-headers {"Host" [(.getAuthority (java.net.URI. origin))]
+                            "Origin" (when request-origin [request-origin])}]
+        (g/assoc! :page-result
+                  (daemon/client-response (g/get :broker) origin method path client-headers (constantly proof)))))))
 
 (defn approve-from-page! [label id]
   (let [origin (g/get :origin)]

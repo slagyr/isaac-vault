@@ -17,6 +17,13 @@
     (should= 1 (:exit (cli/terminal-command! {:terminal? #(throw (AssertionError. "checked the terminal"))}
                         ["approve" "req-1" "--passphrase" "fixture"]))))
 
+  (it "reports a locked terminal without prompting for a passphrase"
+    (let [ops {:terminal? (constantly true)
+               :pending! (constantly {"status" "locked"})
+               :read-passphrase! #(throw (AssertionError. "prompted despite the lock"))}]
+      (should= {:exit 1 :lines ["terminal approval is locked"]}
+               (cli/terminal-command! ops ["approve" "req-1"]))))
+
   (it "sets a passphrase only from a root terminal"
     (let [runs (atom [])
           ops {:root? (constantly false) :terminal? (constantly true)

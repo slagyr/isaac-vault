@@ -89,9 +89,9 @@
       (cond
         (not (request/id? id)) api/INVALID
         (and (= "pending" op) (= #{"op" "id"} fields))
-        (if-let [row (broker/pending-request broker id)] (select-keys row [:summary]) {:error "unknown request"})
+        (broker/terminal-prompt broker id)
 
-        (and (= "approve" op) (= #{"op" "id" "passphrase"} fields) (terminal/valid-passphrase? passphrase))
+        (and (= "approve" op) (= #{"op" "id" "passphrase"} fields) (string? passphrase))
         {:status (broker/approve-terminal! broker id #(terminal/matches? passphrase-file passphrase))}
 
         :else api/INVALID))
