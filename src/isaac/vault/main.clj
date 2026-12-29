@@ -56,6 +56,8 @@
     (case command
       "approve" (if (= 2 (count argv)) (terminal/approve-command! ops id)
                     {:exit 1 :lines ["Usage: isaac-vault approve ID"]})
+      "add-key" (if (= 1 (count argv)) (admin/add-key! ops)
+                  {:exit 1 :lines ["Usage: isaac-vault add-key"]})
       "set-passphrase" (if (= 1 (count argv)) (terminal/set-command! ops)
                             {:exit 1 :lines ["Usage: isaac-vault set-passphrase"]}))
     (catch Exception _ {:exit 1 :lines ["vault operation failed"]})))
@@ -64,6 +66,8 @@
   (let [tty (delay (macos/terminal))
         {:keys [admin-socket terminal-socket]} (deployment/paths macos/BASE)]
     {:root? macos/root? :terminal? #(boolean @tty)
+     :terminal-line! #(doto (.writer ^java.io.Console @tty) (.println ^String %) .flush)
+     :issue-code! #(get (socket-call! admin-socket {:op "add-key" :code-hash %}) "status")
      :read-passphrase! #(.readPassword ^java.io.Console @tty ^String % (object-array 0))
      :pending! #(socket-call! terminal-socket {:op "pending" :id %})
      :approve! (fn [id secret]
@@ -86,7 +90,7 @@
 
 (defn- usage! []
   (binding [*out* *err*]
-    (println "Usage: isaac-vault setup CONFIG | serve CONFIG | revoke-key ID | approve ID | set-passphrase | witness check [BASE] | verify-audit CONFIG [SEQUENCE DIGEST]"))
+    (println "Usage: isaac-vault setup CONFIG | serve CONFIG | add-key | revoke-key ID | approve ID | set-passphrase | witness check [BASE] | verify-audit CONFIG [SEQUENCE DIGEST]"))
   2)
 
 (defn -main [& argv]
@@ -97,7 +101,7 @@
                  "revoke-key" (if (= 2 (count argv))
                                 (report! (admin/revoke-key! {:root? macos/root? :terminal? macos/terminal :revoke! revoke!} file))
                                 (usage!))
-                 ("approve" "set-passphrase") (report! (terminal-command! (terminal-ops) argv))
+                 ("approve" "set-passphrase" "add-key") (report! (terminal-command! (terminal-ops) argv))
                  "serve" (if (= 2 (count argv)) (do (serve! file) 0) (usage!))
                  "verify-audit" (if (#{2 4} (count argv)) (verify! file sequence digest) (usage!))
                  "witness" (if (or (and (= "check" file) (#{2 3} (count argv)))

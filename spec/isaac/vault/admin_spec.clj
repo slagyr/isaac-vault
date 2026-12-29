@@ -1,5 +1,7 @@
 (ns isaac.vault.admin-spec
   (:require [isaac.vault.admin :as sut]
+            [isaac.vault.integrity :as integrity]
+            [isaac.vault.main :as cli]
             [speclj.core :refer :all]))
 
 (describe "Terminal administration"
@@ -24,17 +26,20 @@
   (it "does not contact the broker when the caller is not root or has no terminal"
     (doseq [[root tty] [[false true] [true false]]]
       (should= {:exit 1 :lines ["add-key requires a root terminal"]}
-               (sut/add-key! {:root? (constantly root) :terminal? (constantly tty)
-                              :issue-code! (fn [] (throw (AssertionError. "unexpected issuance")))}))))
+               (cli/terminal-command! {:root? (constantly root) :terminal? (constantly tty)
+                                       :issue-code! (fn [_] (throw (AssertionError. "unexpected issuance")))}
+                                      ["add-key"]))))
 
-  (it "writes the code only to the terminal writer"
+  (it "sends the broker only the hash and writes the code only to the terminal writer"
     (let [lines (atom [])
-          code (apply str (repeat 43 "x"))
+          requests (atom [])
           result (atom nil)
           stdout (with-out-str
-                   (reset! result (sut/add-key! {:root? (constantly true) :terminal? (constantly true)
-                                                 :issue-code! (constantly {"status" "issued" "code" code})
-                                                 :terminal-line! #(swap! lines conj %)})))]
+                   (reset! result (cli/terminal-command! {:root? (constantly true) :terminal? (constantly true)
+                                                          :issue-code! #(do (swap! requests conj %) "issued")
+                                                          :terminal-line! #(swap! lines conj %)} ["add-key"])))
+          [_ code] (re-matches #"One-time passkey registration code: ([A-Za-z0-9_-]{43})" (first @lines))]
+      (should code)
+      (should= [(integrity/hash-edn code)] @requests)
       (should= "" stdout)
-      (should= {:exit 0 :lines []} @result)
-      (should= [(str "One-time passkey registration code: " code)] @lines))))
+      (should= {:exit 0 :lines []} @result))))

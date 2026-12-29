@@ -28,18 +28,34 @@
         (.origins (Set/of origin))
         .build)))
 
+(defn- code-hash? [value]
+  (and (string? value) (boolean (re-matches #"[A-Za-z0-9_-]{43}" value))))
+
 (defn open
   ([conn origin bootstrap clock] (open conn origin bootstrap clock nil (fn [_ _ _])))
   ([conn origin {:keys [code-hash expires]} clock witness! record-counter!]
-   (when-not (and (string? code-hash) (re-matches #"[A-Za-z0-9_-]{43}" code-hash) (pos-int? expires))
+   (when-not (and (code-hash? code-hash) (pos-int? expires))
      (throw (ex-info "invalid enrollment settings" {})))
-   {:conn conn :rp (relying-party origin) :code-hash code-hash :expires expires :clock clock
-    :witness! witness! :record-counter! record-counter! :pending (atom nil)}))
+   {:conn conn :rp (relying-party origin) :clock clock :witness! witness! :record-counter! record-counter!
+    :ceremony (atom {:kind :bootstrap :code-hash code-hash :expires expires})}))
 
-(defn- authorized? [{:keys [conn clock expires code-hash]} code]
-  (and (string? code) (<= 1 (count code) 128) (< (clock) expires)
-       (MessageDigest/isEqual (integrity/utf8 code-hash) (integrity/utf8 (integrity/hash-edn code)))
-       (not (store/enrolled? conn))))
+(defn issue-backup! [{:keys [conn clock ceremony]} code-hash]
+  (if-not (and ceremony (code-hash? code-hash))
+    "unavailable"
+    (locking conn
+      (case (count (store/active-keys conn))
+        0 "unavailable"
+        1 (do (reset! ceremony {:kind :backup :code-hash code-hash :expires (+ (clock) LIFETIME_MS)})
+              "issued")
+        "full"))))
+
+(defn- authorized? [{:keys [conn clock ceremony]} code]
+  (let [{:keys [kind code-hash expires]} @ceremony]
+    (and kind (string? code) (<= 1 (count code) 128) (< (clock) expires)
+         (MessageDigest/isEqual (integrity/utf8 code-hash) (integrity/utf8 (integrity/hash-edn code)))
+         (case kind
+           :bootstrap (not (store/enrolled? conn))
+           :backup (= 1 (count (store/active-keys conn)))))))
 
 (defn- creation-options [^RelyingParty rp label]
   (let [user (-> (UserIdentity/builder) (.name label) (.displayName label)
@@ -51,11 +67,11 @@
     (.startRegistration rp (-> (StartRegistrationOptions/builder) (.user user)
                               (.authenticatorSelection selection) (.timeout LIFETIME_MS) .build))))
 
-(defn begin! [{:keys [conn rp clock pending] :as enrollment} code label]
+(defn begin! [{:keys [conn rp clock ceremony] :as enrollment} code label]
   (locking conn
     (when (and (string? label) (re-matches #"[a-zA-Z0-9_-]{1,64}" label) (authorized? enrollment code))
       (let [^PublicKeyCredentialCreationOptions options (creation-options rp label)]
-        (reset! pending {:options options :expires (+ (clock) LIFETIME_MS)})
+        (swap! ceremony assoc :options options :options-expires (+ (clock) LIFETIME_MS))
         (json/read-json (.toCredentialsCreateJson options))))))
 
 (defn- verified-key [^RelyingParty rp ^PublicKeyCredentialCreationOptions options proof]
@@ -75,18 +91,18 @@
              :count (.getSignatureCount result)}))))
     (catch Exception _ nil)))
 
-(defn finish! [{:keys [conn rp clock pending witness! record-counter!] :as enrollment} code proof]
+(defn finish! [{:keys [conn rp clock ceremony witness! record-counter!] :as enrollment} code proof]
   (locking conn
-    (let [{:keys [options expires]} @pending]
-      (if (and options (< (clock) expires) (authorized? enrollment code)
+    (let [{:keys [options options-expires]} @ceremony]
+      (if (and options (< (clock) options-expires) (authorized? enrollment code)
                (when-let [{:keys [registration count]} (verified-key rp options proof)]
                  (store/transaction! conn witness!
                    (fn [tx]
-                     (when (and (< (clock) expires) (authorized? enrollment code) (store/enroll-key! tx registration))
+                     (when (and (< (clock) options-expires) (authorized? enrollment code) (store/enroll-key! tx registration))
                        (record-counter! tx (:id registration) count)
                        (store/audit! tx {:event :key/registered :key (:label registration)})
                        true)))))
-        (do (reset! pending nil) "registered")
+        (do (reset! ceremony nil) "registered")
         "refused"))))
 
 (defn revoke!
