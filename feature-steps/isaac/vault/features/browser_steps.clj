@@ -12,4 +12,5 @@
 (defwhen "the agent collects session \"{id:string}\"" browser-helpers/collect!)
 (defthen "the collected session opens \"{url:string}\" signed in as \"{username:string}\"" browser-helpers/signed-in!)
 (defthen "practice site \"{origin:string}\" received {n:int} sign-in" browser-helpers/sign-ins)
+(defthen "practice site \"{origin:string}\" received {n:int} sign-ins" browser-helpers/sign-ins)
 (defthen "the collected session has cookies only for \"{domain:string}\"" browser-helpers/cookie-domain)

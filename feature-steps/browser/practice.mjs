@@ -14,7 +14,9 @@ async function fixtures(sites, signIns, route) {
   const {origin, pathname} = new URL(request.url());
   const site = sites[origin];
   const html = (body, extra = {}) => route.fulfill({body, headers: {...headers, ...extra}});
-  const redirect = location => route.fulfill({status: 302, headers: {location}});
+  // A document redirect still passes through Playwright interception on the next request,
+  // unlike a routed HTTP 302 whose redirect hop may use the network.
+  const redirect = target => html(`<script>location.replace(${JSON.stringify(target)});</script>`);
   if (pathname === '/extra-cookie') return html('', {'set-cookie': cookie});
   if (request.method() === 'POST') {
     const fields = new URLSearchParams(request.postData());
