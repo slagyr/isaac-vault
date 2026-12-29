@@ -1,11 +1,136 @@
 #!/bin/sh
 exec /usr/bin/env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C /usr/bin/ruby --disable=gems,rubyopt -x "$0" "$@"
 #!ruby
+require 'etc'
+require 'fileutils'
+require 'open3'
+require 'json'
+require 'rubygems'
+require 'rubygems/package'
+require 'shellwords'
+require 'tempfile'
+require 'tmpdir'
+
 module VaultPackage
   SHA = /\A[0-9a-fA-F]{40}\z/
+  ACCOUNT = /\A[a-z_][a-z0-9_-]*\z/
+  BASE = '/private/var/db/isaac-vault-versions'.freeze
+  COMMAND = '/usr/local/bin/isaac-vault'.freeze
+  SETTINGS = '/private/etc/isaac-vault-package.json'.freeze
+  REPO = 'https://github.com/slagyr/isaac-vault.git'.freeze
+  PATH = '/usr/bin:/bin:/usr/sbin:/sbin'.freeze
+
+  class Error < StandardError; end
+
+  # Match setup: canonical path and no symlink, ACL or non-root writer on any component.
+  def self.trusted?(host, path, type, executable: false, outside_checkout: false)
+    return false unless path.is_a?(String) && path.start_with?('/') && File.expand_path(path) == path &&
+                        !path.match?(/[:[:cntrl:]]/)
+
+    loop do
+      info = host.path_info(path)
+      return false unless info && info[:type] == type && info[:uid].zero? && (info[:mode] & 0022).zero? && !info[:acl]
+      return false if executable && (info[:mode] & 0111).zero?
+      return false if outside_checkout && type == 'directory' && host.path_info(File.join(path, '.git'))
+      return true if path == '/'
+
+      path = File.dirname(path)
+      type = 'directory'
+      executable = false
+    end
+  end
+
+  def self.preflight(host)
+    unless trusted?(host, host.script, 'file', outside_checkout: true)
+      raise Error, 'run package from a root-owned copy outside any checkout'
+    end
+
+    settings = host.settings
+    tools = %w[java node tailscale clojure npm-cli].to_h { |name| [name, settings[name]] }
+    tools.each do |name, path|
+      unless trusted?(host, path, 'file', executable: name != 'npm-cli')
+        raise Error, "#{name} can be changed by someone other than root or is not a trusted file"
+      end
+    end
+    tools['jar'] = File.join(File.dirname(tools.fetch('java')), 'jar')
+    raise Error, 'jar is not a trusted JDK executable' unless trusted?(host, tools['jar'], 'file', executable: true)
+
+    agent, builder = settings.values_at('agent-user', 'build-user')
+    unless [agent, builder].all? { |name| name.is_a?(String) && ACCOUNT.match?(name) }
+      raise Error, 'configure existing agent and build users'
+    end
+    agent_account, build_account = [agent, builder].map { |name| host.account(name) }
+    unless agent_account && build_account && build_account.fetch(:uid).positive? && build_account.fetch(:gid).positive? &&
+           build_account.fetch(:uid) != agent_account.fetch(:uid) && !build_account[:privileged]
+      raise Error, 'the build user must be unprivileged and distinct from the agent user'
+    end
+
+    [tools, builder]
+  end
+
+  def self.wrapper(java, jars)
+    launcher = [java, '--enable-native-access=ALL-UNNAMED', '-Dslf4j.internal.verbosity=WARN', '-cp', jars.join(':'),
+                'clojure.main', '-m', 'isaac.vault.main']
+    "#!/bin/sh\nulimit -c 0 || exit 1\nexec /usr/bin/env -i PATH=#{PATH} #{Shellwords.join(launcher)} \"$@\"\n"
+  end
 
   def self.run(host, args)
-    return [1, ['a full 40-character commit SHA is required']] unless args.size == 1 && SHA.match?(args.first)
-    [1, ['run package as root']] unless host.root?
+    raise Error, 'a full 40-character commit SHA is required' unless args.size == 1 && SHA.match?(args.first)
+    raise Error, 'run package as root' unless host.root?
+
+    sha = args.first.downcase
+    tools, builder = preflight(host)
+    host.with_lock do
+      raise Error, "#{sha} is already installed" if host.installed?(sha)
+
+      host.stage(tools) do |stage|
+        stage.run_as(builder, :fetch_source, sha)
+        stage.run_as(builder, :resolve_jars)
+        stage.run_as(builder, :build_jar)
+        stage.run_as(builder, :install_sidecars)
+        stage.run_as(builder, :download_browser)
+        version = File.join(BASE, sha)
+        java = tools.fetch('java')
+        jars = [File.join(version, 'isaac-vault.jar')] + stage.jars.map { |jar| File.join(version, 'lib', jar) }
+        config = [":java #{java.to_json}", ":classpath [#{jars.map(&:to_json).join(' ')}]",
+                  ":tailscale #{tools.fetch('tailscale').to_json}",
+                  "Node for both sidecars: #{tools.fetch('node')}",
+                  "1Password :script-path: #{version}/adapters/onepassword/read.mjs",
+                  "Browser :script-path: #{version}/adapters/playwright/browser.mjs"]
+        stage.publish(sha, wrapper(java, jars))
+        [0, config]
+      end
+    end
+  rescue Error, SystemCallError, IOError => e
+    [1, [e.message]]
+  end
+
+  # Only regular files and directories cross from the build UID into root's tree.
+  # Never follow, chown, or recursively copy a path in the writable build workspace as root.
+  def self.import_tar(io, tree)
+    count = bytes = 0
+    Gem::Package::TarReader.new(io).each do |entry|
+      count += 1
+      bytes += entry.header.size
+      raise Error, 'build archive is too large' if count > 100_000 || bytes > 2 * 1024**3
+
+      name = entry.full_name.sub(%r{/\z}, '')
+      parts = name.split('/', -1)
+      unless !parts.empty? && parts.all? { |p| !p.empty? && p != '.' && p != '..' && !p.match?(/[[:cntrl:]]/) }
+        raise Error, 'build archive contains an unsafe path'
+      end
+      if entry.directory? && entry.header.size.zero?
+        tree.directory(parts)
+      elsif entry.file?
+        mode = (entry.header.mode & 0100).zero? ? 0644 : 0755
+        tree.file(parts, mode) do |file|
+          raise Error, 'truncated build archive' unless IO.copy_stream(entry, file) == entry.header.size
+        end
+      else
+        raise Error, 'build archive contains an unsupported entry'
+      end
+    end
+  rescue Gem::Package::TarInvalidError, ArgumentError, EOFError
+    raise Error, 'invalid build archive'
   end
 end
