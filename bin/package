@@ -134,3 +134,323 @@ module VaultPackage
     raise Error, 'invalid build archive'
   end
 end
+
+module VaultPackage
+  class ReleaseTree
+    def initialize(root)
+      @root = root
+    end
+
+    def directory(parts)
+      Dir.mkdir(File.join(@root, *parts), 0755)
+    end
+
+    def file(parts, mode)
+      File.open(File.join(@root, *parts), File::WRONLY | File::CREAT | File::EXCL | File::NOFOLLOW, mode) do |file|
+        yield file
+      end
+    end
+  end
+
+  class MacHost
+    def script
+      $PROGRAM_NAME
+    end
+
+    def root?
+      RUBY_PLATFORM.include?('darwin') && Process.uid.zero? && Process.euid.zero?
+    end
+
+    def path_info(path)
+      stat = File.lstat(path)
+      type = stat.ftype
+      return {type: type} unless %w[file directory].include?(type)
+
+      # NUL/newline names cannot reach this check. -e emits each ACL entry on its own line.
+      details, status = Open3.capture2('/bin/ls', '-lde', path)
+      raise Error, 'could not inspect path ACL' unless status.success?
+
+      {type: type, uid: stat.uid, mode: stat.mode, acl: details.lines.size != 1}
+    rescue Errno::ENOENT
+      nil
+    end
+
+    def settings
+      raise Error, "provide a trusted #{SETTINGS}" unless VaultPackage.trusted?(self, SETTINGS, 'file')
+
+      data = JSON.parse(File.read(SETTINGS, 16_385))
+      raise Error, 'invalid package settings' unless data.is_a?(Hash)
+
+      data
+    rescue JSON::ParserError
+      raise Error, 'invalid package settings JSON'
+    end
+
+    def account(name)
+      user = Etc.getpwnam(name)
+      groups, status = Open3.capture2('/usr/bin/id', '-G', name)
+      raise Error, 'could not check account groups' unless status.success? && groups.strip.match?(/\A\d+( \d+)*\z/)
+
+      admin = Etc.getgrnam('admin').gid
+      {uid: user.uid, gid: user.gid, privileged: !(groups.split.map(&:to_i) & [0, admin]).empty?}
+    rescue ArgumentError
+      nil
+    end
+
+    def with_lock
+      ensure_directory(BASE)
+      lock = File.join(BASE, '.package.lock')
+      File.open(lock, File::RDWR | File::CREAT | File::NOFOLLOW, 0600) do |file|
+        raise Error, 'could not lock package directory' unless file.flock(File::LOCK_EX)
+
+        yield
+      end
+    end
+
+    def installed?(sha)
+      File.lstat(File.join(BASE, sha))
+      true
+    rescue Errno::ENOENT
+      false
+    end
+
+    def stage(tools)
+      ensure_directory(File.dirname(COMMAND))
+      if path_info(COMMAND) && !VaultPackage.trusted?(self, COMMAND, 'file', executable: true)
+        raise Error, "refusing to replace an untrusted #{COMMAND}"
+      end
+
+      stage = MacStage.new(tools, method(:account))
+      yield stage
+    ensure
+      stage&.close
+    end
+
+    private
+
+    def ensure_directory(path)
+      unless path_info(path)
+        raise Error, "untrusted install parent for #{path}" unless VaultPackage.trusted?(self, File.dirname(path), 'directory')
+
+        begin
+          Dir.mkdir(path, 0755)
+        rescue Errno::EEXIST
+          # Another installer might have just created it; verify below.
+        end
+      end
+      raise Error, "untrusted install directory #{path}" unless VaultPackage.trusted?(self, path, 'directory')
+    end
+  end
+
+  class MacStage
+    MAX_ARCHIVE = 2 * 1024**3 + 100_000 * 1024
+    SIDECARS = %w[onepassword playwright].freeze
+
+    def initialize(tools, lookup)
+      @tools = tools
+      @lookup = lookup
+    end
+
+    def run_as(user, step, *args)
+      prepare_workspace(user) unless @work
+      as_builder do
+        case step
+        when :fetch_source then fetch_source(args.fetch(0))
+        when :resolve_jars then resolve_jars
+        when :build_jar then build_jar
+        when :install_sidecars then install_sidecars
+        when :download_browser then download_browser
+        else raise Error, 'unknown package step'
+        end
+      end
+    rescue Error => e
+      raise Error, "#{step.to_s.tr('_', ' ')}: #{e.message}"
+    end
+
+    def jars
+      @sealed = Dir.mktmpdir('.release-', BASE)
+      Tempfile.create('artifacts-', @sealed, binmode: true) do |archive|
+        IO.popen('-', 'rb') do |input|
+          if input
+            size = IO.copy_stream(input, archive, MAX_ARCHIVE + 1)
+            raise Error, 'build archive is too large' if size > MAX_ARCHIVE
+          else
+            child do
+              command('/usr/bin/tar', '-cf', '-', '--format=ustar', '--no-mac-metadata', '--no-xattrs',
+                      '--no-acls', '--no-fflags', '-C', 'output', 'isaac-vault.jar', 'lib', 'adapters')
+            end
+          end
+        end
+        raise Error, 'could not export build products' unless $?.success?
+
+        archive.rewind
+        VaultPackage.import_tar(archive, ReleaseTree.new(@sealed))
+      end
+      validate_release
+    end
+
+    def publish(sha, wrapper)
+      final = File.join(BASE, sha)
+      # Reserve the name exclusively. The old command is untouched until the last rename.
+      Dir.mkdir(final, 0700)
+      activated = false
+      begin
+        Dir.children(@sealed).each { |name| File.rename(File.join(@sealed, name), File.join(final, name)) }
+        File.chmod(0755, final)
+        Tempfile.create('.isaac-vault-', File.dirname(COMMAND)) do |file|
+          file.write(wrapper)
+          file.flush
+          file.chmod(0755)
+          file.fsync
+          File.rename(file.path, COMMAND)
+          activated = true
+        end
+      ensure
+        FileUtils.remove_entry(final) unless activated
+      end
+    end
+
+    def close
+      # Clean build-owned contents with build privileges, never by a root tree walk.
+      quietly('release staging') { FileUtils.remove_entry(@sealed) if @sealed }
+      quietly('build workspace') do
+        if @work
+          as_builder { Dir.children('.').each { |entry| FileUtils.remove_entry(entry) } }
+          Dir.rmdir(@work)
+        end
+        Dir.rmdir(@scratch) if @scratch
+      end
+    end
+
+    private
+
+    def prepare_workspace(user)
+      @identity = @lookup.call(user)
+      unless @identity && @identity.fetch(:uid).positive? && @identity.fetch(:gid).positive? && !@identity[:privileged]
+        raise Error, 'build user must be unprivileged'
+      end
+
+      @scratch = Dir.mktmpdir('.build-', BASE)
+      @work = File.join(@scratch, 'work')
+      Dir.mkdir(@work, 0700)
+      File.chown(@identity.fetch(:uid), @identity.fetch(:gid), @work)
+      File.chmod(0711, @scratch)
+    end
+
+    def child(redirect: false)
+      # Drop supplementary groups, then the real/effective/saved group and user IDs, before using the workspace.
+      uid, gid = @identity.values_at(:uid, :gid)
+      Process.groups = []
+      Process::GID.change_privilege(gid)
+      Process::UID.change_privilege(uid)
+      raise Error, 'could not drop build privileges' unless [Process.uid, Process.euid] == [uid, uid] &&
+                                                           [Process.gid, Process.egid] == [gid, gid]
+
+      ENV.replace('PATH' => PATH, 'LC_ALL' => 'C', 'HOME' => @work, 'TMPDIR' => File.join(@work, 'tmp'),
+                  'GIT_CONFIG_NOSYSTEM' => '1', 'GIT_CONFIG_GLOBAL' => '/dev/null', 'GIT_TERMINAL_PROMPT' => '0',
+                  'JAVA_CMD' => @tools.fetch('java'), 'JAVA_HOME' => File.dirname(File.dirname(@tools.fetch('java'))),
+                  'JAVA_TOOL_OPTIONS' => "-Duser.home=#{@work}", 'CLJ_CONFIG' => File.join(@work, 'clojure'),
+                  'PLAYWRIGHT_BROWSERS_PATH' => '0')
+      Dir.chdir(@work)
+      STDIN.reopen('/dev/null')
+      STDOUT.reopen(STDERR) if redirect
+      File.umask(0077)
+      yield
+      exit! 0
+    rescue StandardError => e
+      warn "package build: #{e.message}"
+      exit! 1
+    end
+
+    def as_builder(&block)
+      pid = fork { child(redirect: true, &block) }
+      _, status = Process.wait2(pid)
+      raise Error, 'build process failed' unless status.success?
+    end
+
+    def command(*argv)
+      raise Error, "#{File.basename(argv.first)} failed" unless system(*argv)
+    end
+
+    def capture(*argv)
+      out, status = Open3.capture2(*argv)
+      raise Error, "#{File.basename(argv.first)} failed" unless status.success?
+
+      out.strip
+    end
+
+    def fetch_source(sha)
+      FileUtils.mkdir_p(%w[tmp output/lib output/adapters])
+      command('/usr/bin/git', 'init', '--quiet', '--template=', 'source')
+      Dir.chdir('source') do
+        command('/usr/bin/git', 'fetch', '--no-tags', '--depth=1', REPO, sha)
+        commit = capture('/usr/bin/git', 'rev-parse', '--verify', 'FETCH_HEAD^{commit}')
+        raise Error, 'GitHub did not return the requested commit' unless commit == sha
+
+        command('/usr/bin/git', '-c', 'core.hooksPath=/dev/null', 'checkout', '--quiet', '--detach', commit)
+      end
+    end
+
+    def resolve_jars
+      Dir.chdir('source') do
+        paths = capture(@tools.fetch('clojure'), '-Srepro', '-Spath').split(':').map { |path| File.expand_path(path) }
+        local = %w[src resources].map { |path| File.expand_path(path) }
+        deps = paths - local
+        unless (local - paths).empty? && !deps.empty? && deps.all? { |path| path.end_with?('.jar') && File.file?(path) }
+          raise Error, 'runtime classpath must contain only src, resources and dependency jars'
+        end
+        deps.each_with_index { |path, i| FileUtils.cp(path, format('../output/lib/%04d.jar', i)) }
+      end
+    end
+
+    def build_jar
+      Dir.chdir('source') do
+        command(@tools.fetch('jar'), '--create', '--file', '../output/isaac-vault.jar', '-C', 'src', '.', '-C', 'resources', '.')
+      end
+    end
+
+    def install_sidecars
+      SIDECARS.each do |name|
+        FileUtils.cp_r("source/adapters/#{name}", 'output/adapters')
+        Dir.chdir("output/adapters/#{name}") do
+          command(@tools.fetch('node'), @tools.fetch('npm-cli'), 'ci', '--ignore-scripts', '--no-bin-links',
+                  '--no-audit', '--no-fund')
+        end
+      end
+    end
+
+    def download_browser
+      Dir.chdir('output/adapters/playwright') do
+        command(@tools.fetch('node'), 'node_modules/playwright/cli.js', 'install', '--only-shell', 'chromium')
+        # Playwright writes a workspace-specific symlink into its GC registry. It is not a runtime artifact.
+        FileUtils.rm_rf('node_modules/playwright-core/.local-browsers/.links')
+      end
+    end
+
+    def validate_release
+      required = %w[isaac-vault.jar adapters/onepassword/read.mjs adapters/playwright/browser.mjs]
+      jars = Dir.children(File.join(@sealed, 'lib')).sort
+      browsers = Dir.glob(File.join(@sealed, 'adapters/playwright/node_modules/playwright-core/.local-browsers/',
+                                   'chromium_headless_shell-*/*/chrome-headless-shell'))
+      unless required.all? { |name| File.file?(File.join(@sealed, name)) } && !jars.empty? &&
+             jars.all? { |jar| jar.match?(/\A\d{4}\.jar\z/) && File.file?(File.join(@sealed, 'lib', jar)) } &&
+             browsers.one? { |browser| File.file?(browser) && File.executable?(browser) }
+        raise Error, 'build did not produce the required jars, sidecars and browser'
+      end
+      jars
+    end
+
+    def quietly(label)
+      yield
+    rescue Error, SystemCallError
+      warn "package: could not remove #{label}; have the operator inspect #{BASE}"
+    end
+  end
+end
+
+if File.expand_path($PROGRAM_NAME) == File.expand_path(__FILE__)
+  File.umask(0022)
+  status, lines = VaultPackage.run(VaultPackage::MacHost.new, ARGV)
+  (status.zero? ? STDOUT : STDERR).puts(lines)
+  exit status
+end

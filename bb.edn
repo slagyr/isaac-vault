@@ -10,5 +10,7 @@
   secrets {:doc "Scan committed history and the current worktree (redacted)"
            :task (do (shell "gitleaks git --redact --no-banner .")
                      (shell "gitleaks dir --redact --no-banner ."))}
-  ci {:depends [secrets spec features]}
+  package-spec {:doc "Test packaging against a fake host"
+                :task (shell "ruby" "test/packaging/package_test.rb")}
+  ci {:depends [secrets spec package-spec features]}
   hooks:install {:task (shell "git config core.hooksPath .githooks")}}}
