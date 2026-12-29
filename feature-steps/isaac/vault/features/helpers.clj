@@ -5,6 +5,7 @@
             [isaac.agent.approval.cli]
             [isaac.foundation.cli.api :as cli-api]
             [isaac.foundation.config.api :as config-api]
+            [isaac.vault.api :as api]
             [isaac.vault.approval :as approval]
             [isaac.vault.authenticator :as auth]
             [isaac.vault.daemon :as daemon]
@@ -12,11 +13,12 @@
             [isaac.vault.json :as json]
             [isaac.vault.main :as cli]
             [isaac.vault.terminal :as terminal]
+            [isaac.vault.features.browser-fixture :as browser-fixture]
             [isaac.vault.features.setup-helpers :as setup-helpers]
             [isaac.vault.broker :as broker]
             [isaac.vault.store :as store])
   (:import (java.nio.file Files Path)
-           (java.nio.file.attribute FileAttribute)
+           (java.nio.file.attribute FileAttribute PosixFilePermissions)
            (java.time Instant)
            (java.util.concurrent Callable CountDownLatch Executors TimeUnit)))
 
@@ -62,8 +64,13 @@
 
 (defn start! []
   (when-not (g/get :options)
-    (let [working (Files/createTempDirectory "vault-feature-" (make-array FileAttribute 0))
+    (let [working (Files/createTempDirectory "v-" (into-array FileAttribute
+                                                   [(PosixFilePermissions/asFileAttribute
+                                                      (PosixFilePermissions/fromString "rwx------"))]))
+          working (.toRealPath working (make-array java.nio.file.LinkOption 0))
           clock (g/get :clock)
+          real? (g/get :real-browser?)
+          vault (g/get :vault)
           redirects (atom {}) fills (atom []) seqno (atom 0)
           passphrase-file (.resolve working "terminal-passphrase")]
       (when-let [initial (g/get :initial-passphrase)] (terminal/set-passphrase! passphrase-file initial))
@@ -71,13 +78,22 @@
                 :options (merge (g/get :limits) {:db-path (str (.resolve working "state.db"))
                           :clock #(deref clock) :approval-origin (g/get :origin)
                           :credentials (mapv :registration (vals (g/get :keys)))
-                          :policy (g/get :policy) :vault (g/get :vault)
-                          :mac-key (byte-array 32) :executor (browser redirects fills)
-                          :issue-handle! #(str "s-" (swap! seqno inc))}))))
-  (g/assoc! :broker (broker/open! (g/get :options))))
+                          :policy (g/get :policy)
+                          :vault (if real? (fn [ref fields] (select-keys (vault ref) fields)) vault)
+                          :mac-key (byte-array 32)
+                          :executor (if real? (browser-fixture/executor working) (browser redirects fills))
+                          :issue-handle! #(str "s-" (swap! seqno inc))}
+                         (when real? {:socket-path (str (.resolve working "a.sock"))
+                                      :client-port 0 :agent-user (System/getProperty "user.name")})))))
+  (let [opts (g/get :options)]
+    (if (:socket-path opts)
+      (let [daemon (daemon/start! opts)] (g/assoc! :daemon daemon :broker (:broker daemon)))
+      (g/assoc! :broker (broker/open! opts)))))
 
 (defn stop! []
-  (when-let [b (g/get :broker)] (.close b) (g/dissoc! :broker)))
+  (when-let [service (or (g/get :daemon) (g/get :broker))]
+    (.close ^java.io.Closeable service)
+    (g/dissoc! :daemon :broker)))
 
 (defn restart! [] (stop!) (start!))
 
@@ -95,9 +111,16 @@
   (g/update! :agent-history (fnil conj []) response)
   response)
 
+(defn agent-call! [message]
+  (let [response (if-let [socket-path (g/get-in [:options :socket-path])]
+                   (into {} (map (fn [[k v]] [(keyword k) v])) (module/socket-call! socket-path message))
+                   (api/agent (g/get :broker) (json/write-json message)))]
+    (g/assoc! :agent (record-agent! response))
+    response))
+
 (defn request! [table]
   (let [[action params] (intent table)]
-    (g/assoc! :agent (record-agent! (broker/request! (g/get :broker) action params)))))
+    (agent-call! {:op "request" :action action :params params})))
 
 (defn- run-command! [command at-terminal?]
   (let [b (g/get :broker)
@@ -213,7 +236,7 @@
 (defn client-records [table] (g/should= (records table) (g/get :client)))
 (defn status [id table]
   (let [expected (kv table)
-        response (record-agent! (broker/status (g/get :broker) id))]
+        response (agent-call! {:op "status" :id id})]
     (g/should= expected (if (= {:status "approved"} expected)
                          (select-keys response [:status]) response))))
 (defn not-leaked [s] (g/should-not (str/includes? (pr-str (g/get :agent-history)) s)))
