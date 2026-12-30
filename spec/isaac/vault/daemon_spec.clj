@@ -5,6 +5,7 @@
             [isaac.vault.integrity :as integrity]
             [isaac.vault.json :as json]
             [isaac.vault.enrollment :as enrollment]
+            [isaac.vault.store :as store]
             [isaac.vault.terminal :as terminal]
             [speclj.core :refer :all])
   (:import (java.net URI StandardProtocolFamily UnixDomainSocketAddress)
@@ -12,7 +13,7 @@
            (java.nio.channels Channels SocketChannel)
            (java.nio.file Files)
            (java.nio.file.attribute FileAttribute)
-           (java.time Duration)))
+           (java.time Duration Instant)))
 
 (def ORIGIN "https://approval.example:8443")
 
@@ -145,6 +146,37 @@
     (let [respond #(first (sut/client-response nil ORIGIN "GET" "/approval.js" % (constantly nil)))]
       (should= 404 (respond {"Host" ["approval.example:8443"] "Origin" ["https://approval.example"]}))
       (should= 404 (respond {"Host" ["approval.example:8443" "approval.example:8443"]})))))
+
+(describe "Approval POST origin refusals"
+  (it "rejects bad origins before reading the body and audits only safe fields"
+    (with-daemon {}
+      (fn [{:keys [broker]} _]
+        (doseq [[route origins] [["/approve/req-1" ["null"]]
+                                 ["/deny/req-2" [ORIGIN "https://unexpected.example"]]]]
+          (let [[status _ body] (sut/client-response broker ORIGIN "POST" route {"Origin" origins}
+                                                      #(throw (AssertionError. "unexpected body read")))]
+            (should= 403 status)
+            (should= {"status" "refused"} (json/read-json body))))
+        (should= [{:event :request/refused :id "req-1" :operation "approve" :reason "bad-http-origin"}
+                  {:event :request/refused :id "req-2" :operation "deny" :reason "bad-http-origin"}]
+                 (store/audit-events (:conn broker))))))
+
+  (it "samples origin refusals once per operation per minute across request IDs"
+    (let [now (atom (Instant/parse "2026-12-30T12:00:00Z"))]
+      (with-daemon {:clock #(deref now)}
+        (fn [{:keys [broker]} _]
+          (let [reject! (fn [operation n]
+                          (should= 403 (first (sut/client-response broker ORIGIN "POST" (str "/" operation "/req-" n)
+                                                                  {"Origin" ["null"]} (constantly nil)))))
+                events #(store/audit-events (:conn broker))]
+            (doseq [n (range 1 25) operation ["approve" "deny"]] (reject! operation n))
+            (should= ["req-1" "req-1"] (mapv :id (events)))
+            (swap! now #(.plusSeconds ^Instant % 59))
+            (reject! "approve" 25)
+            (should= 2 (count (events)))
+            (swap! now #(.plusSeconds ^Instant % 1))
+            (reject! "approve" 26)
+            (should= ["req-1" "req-1" "req-26"] (mapv :id (events)))))))))
 
 (describe "Waiting requests page"
   (it "serves the same headers as approval HTML, including on a navigation with no Origin"

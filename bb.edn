@@ -12,5 +12,8 @@
                      (shell "gitleaks dir --redact --no-banner ."))}
   package-spec {:doc "Test packaging against a fake host"
                 :task (shell "ruby" "test/packaging/package_test.rb")}
-  ci {:depends [secrets spec package-spec features]}
+  approval-browser {:doc "Exercise the real approval page in Chromium and WebKit over HTTPS"
+                    :task (shell {:extra-env {"PLAYWRIGHT_BROWSERS_PATH" "0"}}
+                                 "node" "--test" "test/browser/approval_test.mjs")}
+  ci {:depends [secrets spec package-spec features approval-browser]}
   hooks:install {:task (shell "git config core.hooksPath .githooks")}}}

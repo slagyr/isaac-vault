@@ -17,8 +17,10 @@
 (def RATE_WINDOW_MS 60000)
 (def DEFAULT_MAX_PENDING 10)
 (def DEFAULT_PER_ACTION_PER_MINUTE 5)
+(def HTTP_ORIGIN_AUDIT_WINDOW_MS 60000)
 
-(defrecord Broker [conn lock requests limits recent clock verifier policy mac-key vault executor issue-handle! witness! enrollment sessions]
+(defrecord Broker [conn lock requests limits recent origin-refusals clock verifier policy mac-key vault executor
+                   issue-handle! witness! enrollment sessions]
   Closeable
   (close [_]
     (locking lock (.close ^Closeable sessions) (.close ^Connection conn))))
@@ -48,7 +50,7 @@
         conn (store/open! db-path)]
     (try
       (->Broker conn (Object.) (atom {}) {:max-pending max-pending :per-action-per-minute per-action-per-minute}
-                (atom {}) clock verifier policy (aclone ^bytes mac-key) vault executor issue-handle! witness!
+                (atom {}) (atom {}) clock verifier policy (aclone ^bytes mac-key) vault executor issue-handle! witness!
                 (when enrollment
                   (enrollment/open conn approval-origin enrollment #(.toEpochMilli ^Instant (clock)) witness!
                                    (fn [tx id count] (grants/advance-counter! tx mac-key id count))))
@@ -166,6 +168,17 @@
 (defn- refuse! [tx id reason]
   (store/audit! tx {:event :request/refused :id id :reason reason})
   nil)
+
+(defn record-http-origin-refusal! [{:keys [origin-refusals] :as broker} operation id]
+  ;; Two process-wide samples per minute at most, regardless of the IDs or headers sent.
+  (when (#{"approve" "deny"} operation)
+    (locking origin-refusals
+      (let [now (now-ms broker)
+            last-sample (get @origin-refusals operation)]
+        (when (or (nil? last-sample) (<= HTTP_ORIGIN_AUDIT_WINDOW_MS (- now last-sample)))
+          (swap! origin-refusals assoc operation now)
+          (transaction! broker #(store/audit! % {:event :request/refused :id id :operation operation
+                                                 :reason "bad-http-origin"})))))))
 
 (defn- authorize! [tx {:keys [mac-key] :as broker} {:keys [id status] :as row} proof]
   (cond

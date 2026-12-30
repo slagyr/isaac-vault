@@ -7,19 +7,21 @@ trust boundaries and work required before a production deployment.
 
 ## Develop
 
-With Java 21+, Clojure CLI, Babashka, Gitleaks, Ruby (with Minitest) and Node.js 22 installed:
+With Java 21+, Clojure CLI, Babashka, Gitleaks, OpenSSL, Ruby (with Minitest) and Node.js 22 installed:
 
 ```sh
 bb hooks:install
 (cd adapters/playwright && npm ci --ignore-scripts &&
-  PLAYWRIGHT_BROWSERS_PATH=0 ./node_modules/.bin/playwright install --only-shell chromium)
+  PLAYWRIGHT_BROWSERS_PATH=0 ./node_modules/.bin/playwright install --only-shell chromium webkit)
 bb ci
 ```
 
 The browser scenarios use real sandboxed headless Chromium with locally
 intercepted practice pages, a fake vault, and signed software passkeys. They
-do not contact live sites or 1Password. Playwright and its Chromium revision
-are pinned together; GitHub CI installs Chromium's OS dependencies too.
+do not contact live sites or 1Password. `bb approval-browser` runs the real
+approval page and daemon over loopback HTTPS in Chromium and WebKit. WebKit
+is test-only; the installed release still contains only Chromium. Playwright
+pins both browser revisions, and GitHub CI installs their OS dependencies.
 Install the 1Password sidecar separately using `npm ci --ignore-scripts` in
 `adapters/onepassword`.
 

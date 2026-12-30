@@ -117,10 +117,19 @@
                           (finally (.release slots)))))
             (catch RejectedExecutionException _ (.close channel) (.release slots))))))))
 
+(defn- refuse-origin! [broker method path]
+  (when (= "POST" method)
+    (let [[_ operation id] (re-matches #"/(approve|deny)/([^/]+)" path)]
+      (when (request/id? id)
+        (try (broker/record-http-origin-refusal! broker operation id)
+             (catch Exception _ ;; An audit failure must not change the refusal or log request data.
+               (.println System/err "{\"event\":\"audit/origin-refusal-write-failed\"}"))))))
+  [403 {:status "refused"}])
+
 (defn- client-reply [broker approval-origin method path origins read-proof!]
   (let [registration? (and (:enrollment broker) (api/REGISTER_PATHS path))]
     (if (and (or registration? (seq origins)) (not= [approval-origin] (vec origins)))
-      [403 {:status "refused"}]
+      (refuse-origin! broker method path)
       (try
         (let [proof (when (and (= method "POST") (or registration? (.startsWith path "/approve/")))
                       (read-proof!))]
