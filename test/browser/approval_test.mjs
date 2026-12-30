@@ -142,15 +142,18 @@ test('WebKit submits Deny from the real approval page', async () => {
 
 async function stubWebKitPrompt(page, cancel) {
   await page.addInitScript(cancel => {
-    // The Ubuntu WebKit build lacks the native JSON parser. The simulated
-    // prompt does not need binary options; leave the native parser alone where present.
-    globalThis.PublicKeyCredential ??= {};
-    PublicKeyCredential.parseRequestOptionsFromJSON ??= options => options;
-    navigator.credentials.get = async () => {
-      document.documentElement.dataset.promptInvoked = 'true';
-      if (cancel) throw new DOMException('fixture prompt cancelled', 'NotAllowedError');
-      return {toJSON: () => ({})};
-    };
+    // Some WebKit builds do not expose WebAuthn at all. Stub the browser's
+    // credential interface, not the daemon's challenge or either POST.
+    Object.defineProperty(globalThis, 'PublicKeyCredential', {
+      value: {parseRequestOptionsFromJSON: options => options},
+    });
+    Object.defineProperty(navigator, 'credentials', {
+      value: {get: async () => {
+        document.documentElement.dataset.promptInvoked = 'true';
+        if (cancel) throw new DOMException('fixture prompt cancelled', 'NotAllowedError');
+        return {toJSON: () => ({})};
+      }},
+    });
   }, cancel);
 }
 
