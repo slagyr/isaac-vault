@@ -85,7 +85,10 @@ async function postFromPage(page, button, path, expectedStatus) {
   const [reply] = await Promise.all([
     page.waitForResponse(r => r.url() === origin + path && r.request().method() === 'POST'),
     page.locator(button).click(),
-  ]);
+  ]).catch(async cause => {
+    const status = await page.locator('#status').textContent();
+    throw new Error(`${path} did not complete (page status: ${JSON.stringify(status)})`, {cause});
+  });
   assert.equal(origins.get(path), origin, `${path} must send the exact approval origin`);
   assert.equal(reply.status(), expectedStatus, path);
 }
@@ -137,13 +140,24 @@ test('WebKit submits Deny from the real approval page', async () => {
   });
 });
 
+async function stubWebKitPrompt(page, cancel) {
+  await page.addInitScript(cancel => {
+    // The Ubuntu WebKit build lacks the native JSON parser. The simulated
+    // prompt does not need binary options; leave the native parser alone where present.
+    globalThis.PublicKeyCredential ??= {};
+    PublicKeyCredential.parseRequestOptionsFromJSON ??= options => options;
+    navigator.credentials.get = async () => {
+      document.documentElement.dataset.promptInvoked = 'true';
+      if (cancel) throw new DOMException('fixture prompt cancelled', 'NotAllowedError');
+      return {toJSON: () => ({})};
+    };
+  }, cancel);
+}
+
 test('WebKit reaches the verifier and displays a generic vault refusal', async () => {
   await withBrowser(webkit, async (_, page) => {
-    // WebKit has no Playwright virtual authenticator. Stub only the prompt;
-    // the real browser, TLS relay, daemon and assertion verifier still run.
-    await page.addInitScript(() => {
-      navigator.credentials.get = async () => ({toJSON: () => ({})});
-    });
+    // WebKit has no virtual authenticator. The browser, HTTP and verifier are real.
+    await stubWebKitPrompt(page, false);
     await page.goto(`${origin}/approval/${ids[3]}`);
     await postFromPage(page, '#approve', `/approve/${ids[3]}`, 403);
     await statusIs(page, VAULT_REFUSAL);
@@ -156,12 +170,11 @@ test('WebKit reaches the verifier and displays a generic vault refusal', async (
 
 test('WebKit displays a different message when the passkey prompt is cancelled', async () => {
   await withBrowser(webkit, async (_, page) => {
-    await page.addInitScript(() => {
-      navigator.credentials.get = async () => { throw new DOMException('fixture prompt cancelled', 'NotAllowedError'); };
-    });
+    await stubWebKitPrompt(page, true);
     await page.goto(`${origin}/approval/${ids[4]}`);
     await page.locator('#approve').click();
     await statusIs(page, PROMPT_FAILURE);
+    assert.equal(await page.locator('html').getAttribute('data-prompt-invoked'), 'true');
     assert.equal(origins.has(`/approve/${ids[4]}`), false);
     assert.equal(await page.locator('#approve').isEnabled(), true);
     assert.equal(await page.locator('#deny').isEnabled(), true);
