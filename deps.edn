@@ -16,6 +16,9 @@
  :aliases
  {:broker {:jvm-opts ["--enable-native-access=ALL-UNNAMED" "-Dslf4j.internal.verbosity=WARN"]
            :main-opts ["-m" "isaac.vault.main"]}
+  :approval-browser {:extra-paths ["test"]
+                     :jvm-opts ["--enable-native-access=ALL-UNNAMED" "-Dslf4j.internal.verbosity=WARN"]
+                     :main-opts ["-m" "browser.approval-fixture"]}
   :module-test {:extra-paths ["modules/isaac.vault/src" "modules/isaac.vault/resources"]
                 :extra-deps {io.github.slagyr/isaac-agent {:git/url "https://github.com/slagyr/isaac-agent.git"
                                                           :git/sha "275d52ec5aaf0096fbc92b884657df54aa2a1fb5"}}}

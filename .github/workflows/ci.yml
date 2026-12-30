@@ -38,13 +38,14 @@ jobs:
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: '22.23.3'
-      - name: Install pinned Playwright and Chromium
+      - name: Install pinned Playwright, Chromium and test-only WebKit
         working-directory: adapters/playwright
         env:
           PLAYWRIGHT_BROWSERS_PATH: '0'
         run: |
           npm ci --ignore-scripts
           ./node_modules/.bin/playwright install --with-deps --only-shell chromium
+          ./node_modules/.bin/playwright install --with-deps webkit
           # No site or secrets are involved in this check; keep startup diagnostics visible.
           node --input-type=module -e 'import {chromium} from "playwright"; const browser = await chromium.launch({chromiumSandbox: true}); await browser.close()'
       - name: Test and scan for secrets

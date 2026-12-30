@@ -1,0 +1,185 @@
+import assert from 'node:assert/strict';
+import {execFile, spawn} from 'node:child_process';
+import {once} from 'node:events';
+import {mkdtemp, readFile, rm} from 'node:fs/promises';
+import http from 'node:http';
+import https from 'node:https';
+import {join} from 'node:path';
+import {createInterface} from 'node:readline';
+import {after, before, test} from 'node:test';
+import {promisify} from 'node:util';
+import {chromium, webkit} from '../../adapters/playwright/node_modules/playwright/index.mjs';
+
+const CODE = 'local-browser-fixture';
+const ACTION_TIMEOUT = 10_000;
+const VAULT_REFUSAL = 'The request was refused by the vault.';
+const PROMPT_FAILURE = 'The passkey prompt did not finish.';
+const origins = new Map();
+let scratch, relay, origin, child, exited, readLine, port, ids;
+
+// The browser uses real HTTPS and HTTP requests, not Playwright routing. Only TLS
+// terminates here; in particular the browser's Host and Origin reach the daemon unchanged.
+function forward(request, response) {
+  if (request.method === 'POST') origins.set(request.url, request.headers.origin);
+  const upstream = http.request({host: '127.0.0.1', port, method: request.method,
+    path: request.url, headers: request.headers}, reply => {
+    response.writeHead(reply.statusCode, reply.headers);
+    reply.pipe(response);
+  });
+  upstream.on('error', () => { response.writeHead(502); response.end(); });
+  request.pipe(upstream);
+}
+
+async function readFixture() {
+  const line = await readLine.next();
+  assert.equal(line.done, false, 'Vault fixture exited without a response');
+  return JSON.parse(line.value);
+}
+
+before(async () => {
+  scratch = await mkdtemp('/tmp/isaac-vault-browser-');
+  const key = join(scratch, 'tls.key');
+  const cert = join(scratch, 'tls.crt');
+  await promisify(execFile)('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-days', '1',
+    '-subj', '/CN=localhost', '-addext', 'subjectAltName=DNS:localhost', '-keyout', key, '-out', cert],
+  {timeout: ACTION_TIMEOUT});
+  relay = https.createServer({key: await readFile(key), cert: await readFile(cert)}, forward);
+  relay.listen(0, '127.0.0.1');
+  await once(relay, 'listening');
+  origin = `https://localhost:${relay.address().port}`;
+  child = spawn('clojure', ['-M:approval-browser', origin, scratch, CODE],
+    {stdio: ['pipe', 'pipe', 'inherit']});
+  exited = once(child, 'close');
+  readLine = createInterface({input: child.stdout})[Symbol.asyncIterator]();
+  ({port, ids} = await readFixture());
+}, {timeout: 60_000});
+
+after(async () => {
+  relay?.closeAllConnections();
+  relay?.close();
+  if (child) {
+    child.stdin.end();
+    await exited;
+  }
+  if (scratch) await rm(scratch, {recursive: true, force: true});
+}, {timeout: ACTION_TIMEOUT});
+
+async function withBrowser(engine, exercise) {
+  const browser = await engine.launch(engine === chromium ? {chromiumSandbox: true} : {});
+  try {
+    // Trust the ephemeral self-signed certificate only in this test context.
+    const context = await browser.newContext({ignoreHTTPSErrors: true});
+    context.setDefaultTimeout(ACTION_TIMEOUT);
+    context.setDefaultNavigationTimeout(ACTION_TIMEOUT);
+    await exercise(context, await context.newPage());
+  } finally {
+    await browser.close();
+  }
+}
+
+async function statusIs(page, value) {
+  await page.waitForFunction(expected => document.querySelector('#status').textContent === expected, value);
+}
+
+async function postFromPage(page, button, path, expectedStatus) {
+  const [reply] = await Promise.all([
+    page.waitForResponse(r => r.url() === origin + path && r.request().method() === 'POST'),
+    page.locator(button).click(),
+  ]).catch(async cause => {
+    const status = await page.locator('#status').textContent();
+    throw new Error(`${path} did not complete (page status: ${JSON.stringify(status)})`, {cause});
+  });
+  assert.equal(origins.get(path), origin, `${path} must send the exact approval origin`);
+  assert.equal(reply.status(), expectedStatus, path);
+}
+
+async function snapshot() {
+  child.stdin.write('\n');
+  return readFixture();
+}
+
+test('Chromium enrolls a virtual passkey, approves with it, and denies a separate request', async () => {
+  await withBrowser(chromium, async (context, page) => {
+    const cdp = await context.newCDPSession(page);
+    await cdp.send('WebAuthn.enable');
+    await cdp.send('WebAuthn.addVirtualAuthenticator', {options: {protocol: 'ctap2', transport: 'internal',
+      hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true}});
+
+    await page.goto(`${origin}/enroll`);
+    await page.locator('#label').fill('chromium-fixture');
+    await page.locator('#code').fill(CODE);
+    await page.locator('button[type=submit]').click();
+    await statusIs(page, 'Passkey registered.');
+
+    await page.goto(`${origin}/approval/${ids[0]}`);
+    await postFromPage(page, '#approve', `/approve/${ids[0]}`, 200);
+    await statusIs(page, 'Approval accepted. Check the action status for the result.');
+    await page.goto(`${origin}/approval/${ids[1]}`);
+    await postFromPage(page, '#deny', `/deny/${ids[1]}`, 200);
+    await statusIs(page, 'Request denied.');
+    const {requests} = await snapshot();
+    assert.equal(requests[0].status, 'approved');
+    assert.equal(requests[1].status, 'denied');
+  });
+});
+
+test('WebKit submits Deny from the real approval page', async () => {
+  await withBrowser(webkit, async (context, page) => {
+    const stalePage = await context.newPage();
+    const url = `${origin}/approval/${ids[2]}`;
+    const [reply] = await Promise.all([page.goto(url), stalePage.goto(url)]);
+    const headers = reply.headers();
+    assert.equal(headers['referrer-policy'], 'no-referrer');
+    assert.equal(headers['content-security-policy'], "default-src 'self'; frame-ancestors 'none'");
+    assert.equal(headers['cache-control'], 'no-store');
+    await postFromPage(page, '#deny', `/deny/${ids[2]}`, 200);
+    await statusIs(page, 'Request denied.');
+    assert.equal((await snapshot()).requests[2].status, 'denied');
+    await postFromPage(stalePage, '#deny', `/deny/${ids[2]}`, 403);
+    await statusIs(stalePage, VAULT_REFUSAL);
+  });
+});
+
+async function stubWebKitPrompt(page, cancel) {
+  await page.addInitScript(cancel => {
+    // Some WebKit builds do not expose WebAuthn at all. Stub the browser's
+    // credential interface, not the daemon's challenge or either POST.
+    Object.defineProperty(globalThis, 'PublicKeyCredential', {
+      value: {parseRequestOptionsFromJSON: options => options},
+    });
+    Object.defineProperty(navigator, 'credentials', {
+      value: {get: async () => {
+        document.documentElement.dataset.promptInvoked = 'true';
+        if (cancel) throw new DOMException('fixture prompt cancelled', 'NotAllowedError');
+        return {toJSON: () => ({})};
+      }},
+    });
+  }, cancel);
+}
+
+test('WebKit reaches the verifier and displays a generic vault refusal', async () => {
+  await withBrowser(webkit, async (_, page) => {
+    // WebKit has no virtual authenticator. The browser, HTTP and verifier are real.
+    await stubWebKitPrompt(page, false);
+    await page.goto(`${origin}/approval/${ids[3]}`);
+    await postFromPage(page, '#approve', `/approve/${ids[3]}`, 403);
+    await statusIs(page, VAULT_REFUSAL);
+    const {audit, requests} = await snapshot();
+    assert.ok(audit.some(event => event.id === ids[3] && event.event === ':request/refused' &&
+      event.reason === 'bad-assertion'), 'WebKit assertion reached the verifier');
+    assert.equal(requests[3].status, 'pending');
+  });
+});
+
+test('WebKit displays a different message when the passkey prompt is cancelled', async () => {
+  await withBrowser(webkit, async (_, page) => {
+    await stubWebKitPrompt(page, true);
+    await page.goto(`${origin}/approval/${ids[4]}`);
+    await page.locator('#approve').click();
+    await statusIs(page, PROMPT_FAILURE);
+    assert.equal(await page.locator('html').getAttribute('data-prompt-invoked'), 'true');
+    assert.equal(origins.has(`/approve/${ids[4]}`), false);
+    assert.equal(await page.locator('#approve').isEnabled(), true);
+    assert.equal(await page.locator('#deny').isEnabled(), true);
+  });
+});
