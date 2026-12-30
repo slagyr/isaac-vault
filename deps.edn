@@ -23,5 +23,5 @@
   :spec {:jvm-opts ["--enable-native-access=ALL-UNNAMED" "-Dslf4j.internal.verbosity=WARN"] :main-opts ["-m" "speclj.main"]}
   :features {:jvm-opts ["--enable-native-access=ALL-UNNAMED" "-Dslf4j.internal.verbosity=WARN"]
              :extra-paths ["feature-steps"]
-             :extra-deps {io.github.slagyr/gherclj {:git/tag "v1.3.0" :git/sha "9c3bb1d"}}
+             :extra-deps {io.github.slagyr/gherclj {:git/tag "v1.5.0" :git/sha "c1df8cc27565d6edb17638d4fda7985fdcc5cf03"}}
              :main-opts ["-m" "gherclj.main" "-s" "isaac.vault.features.*steps" "-F" "clojure/speclj"]}}}

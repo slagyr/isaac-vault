@@ -22,7 +22,6 @@ Feature: Packaging — one root-run script installs a pinned vault nobody else c
       | node      | root  |
       | tailscale | root  |
 
-  @wip
   Scenario: a full commit installs everything root-owned and closed to others
     When the package script is run as root with "1111111111111111111111111111111111111111"
     Then the package exit code is 0
@@ -38,7 +37,6 @@ Feature: Packaging — one root-run script installs a pinned vault nobody else c
     And the package output contains ":java"
     And the package output contains ":classpath"
 
-  @wip
   Scenario Outline: anything but a full commit SHA is refused
     When the package script is run as root with "<version>"
     Then the package exit code is 1
@@ -51,7 +49,6 @@ Feature: Packaging — one root-run script installs a pinned vault nobody else c
       | v0.1.0  |
       | 1111111 |
 
-  @wip
   Scenario Outline: a script someone else could change refuses to run
     Given the package script is owned by "<owner>" with mode "<mode>"
     When the package script is run as root with "1111111111111111111111111111111111111111"
@@ -64,7 +61,6 @@ Feature: Packaging — one root-run script installs a pinned vault nobody else c
       | cordelia | 755  |
       | root     | 775  |
 
-  @wip
   Scenario: downloads and builds run as the build user only
     When the package script is run as root with "1111111111111111111111111111111111111111"
     Then these ran only as "_vaultbuild":
@@ -74,7 +70,6 @@ Feature: Packaging — one root-run script installs a pinned vault nobody else c
       | install sidecars |
       | download browser |
 
-  @wip
   Scenario Outline: a program someone else could change is refused
     Given these programs are on the host:
       | program   | owner    |
@@ -90,7 +85,6 @@ Feature: Packaging — one root-run script installs a pinned vault nobody else c
       | node      |
       | tailscale |
 
-  @wip
   Scenario: an installed version is never overwritten
     Given version "1111111111111111111111111111111111111111" is installed and in use
     When the package script is run as root with "1111111111111111111111111111111111111111"
@@ -98,7 +92,6 @@ Feature: Packaging — one root-run script installs a pinned vault nobody else c
     And the package output contains "already installed"
     And the package host is unchanged
 
-  @wip
   Scenario: a failed install leaves the previous version in use
     Given version "1111111111111111111111111111111111111111" is installed and in use
     And the "build jar" step will fail

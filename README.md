@@ -7,7 +7,7 @@ trust boundaries and work required before a production deployment.
 
 ## Develop
 
-With Java 21+, Clojure CLI, Babashka, Gitleaks and Node.js 22 installed:
+With Java 21+, Clojure CLI, Babashka, Gitleaks, Ruby (with Minitest) and Node.js 22 installed:
 
 ```sh
 bb hooks:install
@@ -25,23 +25,67 @@ Install the 1Password sidecar separately using `npm ci --ignore-scripts` in
 
 ## Install on macOS (operator only)
 
-Do not run setup from an Isaac session. Review and install a pinned copy of the
-vault, its dependencies, both Node sidecars and the pinned Chromium browser on
-root-owned, non-agent-writable paths. Install Chromium under the Playwright
-package using the command above as an unprivileged build user, then copy the
-package and its browser together to the trusted install. Package `src/` and `resources/` together
-in a jar; resolve `clojure -Spath` as a build user, and install the resulting
-jars separately. Do not run the Clojure CLI or a package manager as root from
-an agent checkout. Run the pinned JVM entry point via a root-owned command
-named `isaac-vault` (install it at `/usr/local/bin/isaac-vault` to use the
-Isaac CLI integration); e.g. an operator-written wrapper ending in:
+Run packaging and setup only from a trusted local operator terminal, never
+from an Isaac session or an agent checkout. Pick and review a full commit SHA.
+Use a dedicated **existing** local build account, distinct from the agent and
+not an administrator (including no custom sudo grants). Packaging does not
+create users. It uses a fresh work directory and home for the build account.
 
-```sh
-ulimit -c 0 || exit 1
-exec "$TRUSTED_JAVA" --enable-native-access=ALL-UNNAMED -cp "$TRUSTED_CP" clojure.main -m isaac.vault.main "$@"
+Create `/private/etc/isaac-vault-package.json` as root, with no inherited ACLs
+or group/other write permissions. For example (replace the users and paths):
+
+```json
+{
+  "agent-user": "cordelia",
+  "build-user": "_vaultbuild",
+  "java": "/Library/Java/JavaVirtualMachines/temurin-21.jdk/Contents/Home/bin/java",
+  "node": "/usr/local/bin/node",
+  "tailscale": "/Applications/Tailscale.app/Contents/MacOS/Tailscale",
+  "clojure": "/usr/local/bin/clojure",
+  "npm-cli": "/usr/local/lib/node_modules/npm/bin/npm-cli.js"
+}
 ```
 
-In the installed wrapper use fixed, vetted paths, not caller-supplied values.
+Use canonical paths outside agent control: no symlinks, ACLs, non-root
+owners or group/other write permission on any path component. Supply the
+actual `npm-cli.js`, not the `npm` symlink. Java 21+ must include `jar`, Node
+22 must include npm, and Clojure CLI and its supporting files must be trusted.
+A user-owned Homebrew installation does not meet this requirement. The build
+account needs HTTPS access to GitHub, the dependency repositories, npm and the
+Playwright browser CDN. The macOS tools (including system Ruby and a working
+system Git) must already be available.
+
+From a root shell, fetch the reviewed copy of the installer **by SHA** into
+a fresh root-owned directory outside any checkout. Use the canonical
+`/private/var` path, not its `/var` alias. Replace `SHA` with that same full
+commit SHA before running:
+
+```sh
+set -eu
+umask 077
+SHA='<reviewed full commit SHA>'
+PACKAGE_DIR=$(/usr/bin/mktemp -d /private/var/db/vault-package-script.XXXXXXXX)
+/usr/bin/curl --fail --silent --show-error \
+  "https://raw.githubusercontent.com/slagyr/isaac-vault/$SHA/bin/package" \
+  --output "$PACKAGE_DIR/package"
+/bin/chmod 0700 "$PACKAGE_DIR/package"
+"$PACKAGE_DIR/package" "$SHA"
+```
+
+The script fetches and verifies the requested Git commit itself. It resolves
+classpath jars, builds one jar containing `src` and `resources`, runs `npm ci
+--ignore-scripts` for both sidecars, and downloads Playwright's pinned Chromium
+headless shell as the build user. The release goes into
+`/private/var/db/isaac-vault-versions/<sha>`. The script never overwrites a
+version and only replaces `/usr/local/bin/isaac-vault` after the new release is
+ready. If forcibly interrupted, inspect any leftover staging or version
+directory before retrying; do not remove a version referenced by the command
+or by an existing setup. Packaging never runs setup, reads tokens, creates
+users, or changes launchd. Updating the wrapper does not update an existing
+launchd configuration.
+
+Use the printed `:java`, `:classpath` and `:tailscale` values in the setup
+config, and the printed Node and script paths in `:onepassword` and `:browser`.
 Invoke `sudo isaac-vault setup CONFIG` from a local terminal with the absolute
 path of a root-owned EDN file. Setup takes these values in addition to `:policy`,
 `:onepassword`, `:browser` (or `:executor-factory`), `:approval-origin`, `:agent-user` and
