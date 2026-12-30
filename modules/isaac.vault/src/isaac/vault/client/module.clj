@@ -106,7 +106,10 @@
                                             "max" {:type "integer" :minimum 1}}
                 :required ["action" "site"] :additionalProperties false}
    :handler (fn [args]
-              (if-let [message (request-message args)] (tool-call socket-path message) "Invalid Vault request"))})
+              ;; Strip only Isaac's reserved metadata before checking the exact request shape.
+              (let [args (dissoc args "session_key" "caller_crew" "turn_cwd" "request_id" "progress!" "crew" "state_dir"
+                                     :session_key :caller_crew :turn_cwd :request_id :progress! :crew :state_dir)]
+                (if-let [message (request-message args)] (tool-call socket-path message) "Invalid Vault request")))})
 
 (defn- write-session! [state]
   (let [permissions (PosixFilePermissions/asFileAttribute (PosixFilePermissions/fromString "rw-------"))
