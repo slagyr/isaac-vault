@@ -43,7 +43,9 @@
         entry))))
 
 (defn drop! [{:keys [executor] :as sessions} id state]
-  (when-let [entry (take! sessions id nil state)] (close-context! executor (:context entry))))
+  (when-let [entry (take! sessions id nil state)]
+    (close-context! executor (:context entry))
+    true))
 
 (defn put! [{:keys [entries gate timer] :as sessions} id context request expires now guided?]
   (locking gate
@@ -104,9 +106,11 @@
                     (audit! request op (get raw "label"))
                     (when (= op "look") (vreset! looked? true)))
                   (cond
-                    (get reply "session") (drop! sessions id :finished)
-                    (or (get raw "closed") (get raw "session")) (drop! sessions id :closed))
-                  reply)))
+                    (not (pos? (remaining))) (do (drop! sessions id :expired) UNKNOWN)
+                    (not (active?)) UNKNOWN
+                    (get reply "session") (if (drop! sessions id :finished) reply UNKNOWN)
+                    (or (get raw "closed") (get raw "session")) (do (drop! sessions id :closed) reply)
+                    :else reply))))
             (catch Exception _
               (drop! sessions id (if (pos? (remaining)) :closed :expired))
               UNKNOWN)))))

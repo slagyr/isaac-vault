@@ -86,6 +86,17 @@
     (swap! @clock #(.plusSeconds % 300))
     (should= {:status "approved" :result "sign-in expired"} (broker/status @service "req-1")))
 
+  (it "does not hand over a sign-in that expires while the handover audit is written"
+    (broker/approve-terminal! @service "req-1" (constantly true))
+    (reset! @answer {"session" STATE "address" ADDRESS})
+    (let [audit! store/audit!]
+      (with-redefs [store/audit! (fn [tx entry]
+                                  (swap! @clock #(.plusSeconds % 300))
+                                  (audit! tx entry))]
+        (let [reply (operate! @service "finish")]
+          (should= [{:error "unknown session"} {:status "approved" :result "sign-in expired"}]
+                   [reply (broker/status @service "req-1")])))))
+
   (it "reports a closed sign-in without its handle"
     (broker/approve-terminal! @service "req-1" (constantly true))
     (reset! @answer {"error" "not the approved site" "closed" true})
