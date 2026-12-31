@@ -18,22 +18,33 @@ function variants(value) {
 // overlong source strings instead. One regex avoids reprocessing replacements.
 export function redactor() {
   const values = new Map();
+  const spacedCodes = new Set();
   let pattern;
-  function add(value, {token = false} = {}) {
+  function add(value, {token = false, spacedCode = false} = {}) {
+    if (spacedCode && /^[0-9]+$/.test(value)) spacedCodes.add(value);
     for (const text of new Set([value, value.toUpperCase(), value.toLowerCase()])) {
       for (const variant of variants(text)) {
-        if (variant) values.set(variant, (values.get(variant) ?? true) && token);
+        if (variant && !(variant === value && spacedCodes.has(value))) {
+          values.set(variant, (values.get(variant) ?? true) && token);
+        }
       }
     }
     const escaped = [...values].sort(([a], [b]) => b.length - a.length).map(([text, whole]) => {
       const literal = text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
       return whole ? `(?<![\\p{L}\\p{N}_])${literal}(?![\\p{L}\\p{N}_])` : literal;
     });
-    pattern = new RegExp(escaped.join('|'), 'giu');
+    const spaced = [...spacedCodes].sort((a, b) => b.length - a.length).map(code =>
+      `(?<![0-9])${[...code].join('\\s*')}(?![0-9])`);
+    pattern = new RegExp([...spaced, ...escaped].join('|'), 'giu');
   }
   function contains(value) {
     if (typeof value === 'string') return pattern ? value.search(pattern) !== -1 : false;
     return value !== null && typeof value === 'object' && Object.entries(value).some(entry => entry.some(contains));
   }
-  return {add, contains, blank: text => pattern ? text.replace(pattern, HIDDEN) : text};
+  const blank = text => pattern ? text.replace(pattern, HIDDEN) : text;
+  // Labels and headings are normalized to single lines. Keep one result per
+  // element even when a match crosses boundaries in the public projection.
+  const blankLines = lines => !pattern || !lines.length ? lines :
+    lines.join('\n').replace(pattern, match => match.replace(/[^\n]+/g, HIDDEN)).split('\n');
+  return {add, contains, blank, blankLines};
 }

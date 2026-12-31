@@ -16,6 +16,58 @@ const sixForm = form('/verify', Array.from({length: 6}, (_, i) =>
   `<script>const boxes = [...document.querySelectorAll('input')]; boxes[0].addEventListener('paste', event => {
     event.preventDefault(); [...event.clipboardData.getData('text/plain')].forEach((digit, i) => { boxes[i].value = digit; });
   });</script>`;
+const codeSpreadForm = mode => {
+  const boxes = Array.from({length: 6}, (_, i) =>
+    input(`digit-${i}`, `Digit ${i + 1} of 6`, 'text', 'maxlength="1"')).join('');
+  return form('/verify', boxes + input('reference', 'Reference', 'text', 'value="Reference 42"') +
+    input('device', 'Device name') + '<div id="status"></div><div id="mirror"></div>', 'Verify') + `<script>
+  const mode = ${JSON.stringify(mode)};
+  const first = document.querySelector('#digit-0');
+  first.addEventListener('input', event => {
+    const code = event.target.value;
+    const distribute = () => {
+      if (mode === 'text') {
+        document.querySelector('#mirror').innerHTML = '<h1>' + [...code].map(d => '<div>' + d + '</div>').join('') + '</h1>' +
+          '<p>Invoice 96789014</p><p>Count 42</p>' +
+          [...code].map(d => '<h2>' + d + '</h2>').join('') +
+          '<button aria-label="Retry ' + [...code].join(' ') + '">Retry</button>' +
+          '<button aria-label="Retry ' + [...code].join(' ') + '">Retry</button>' +
+          [...code].map(d => '<button type=button aria-label=' + d + '>Digit</button>').join('');
+      } else if (mode === 'frame') {
+        const iframe = document.createElement('iframe');
+        iframe.src = '/code-fragment';
+        iframe.onload = () => {
+          iframe.contentDocument.querySelector('input').value = code.slice(-2);
+          document.querySelector('#status').textContent = 'Distribution complete';
+        };
+        document.body.append(iframe);
+        document.querySelectorAll('input[id^=digit-]').forEach(box => box.remove());
+        return;
+      } else {
+        for (const [i, digit] of [...code].entries()) {
+          let box = document.querySelector('#digit-' + i);
+          if (mode === 'replacement') {
+            const replacement = box.cloneNode();
+            box.replaceWith(replacement);
+            box = replacement;
+          }
+          box.value = digit;
+        }
+      }
+      document.querySelector('#status').textContent = 'Distribution complete';
+    };
+    if (mode === 'timer') setTimeout(distribute, 400);
+    else distribute();
+  });
+  </script>`;
+};
+const fieldSpread = field => input('prefix', 'Prefix', 'text', 'readonly') +
+  input('suffix', 'Suffix', 'text', 'disabled') + '<input id=submit-copy type=button value=Continue>' + '<script>document.querySelector(' + JSON.stringify('#' + field) +
+  `).addEventListener('change', event => {
+    document.querySelector('#prefix').value = event.target.value.slice(0, 5);
+    document.querySelector('#suffix').value = event.target.value.slice(-4).toUpperCase();
+    document.querySelector('#submit-copy').value = event.target.value.slice(0, 5);
+  });</script>`;
 const scriptForm = `<section>${username}${password}<button>Sign in</button></section><script>
   document.querySelector('button').onclick = async () => {
     const body = new URLSearchParams({username: document.querySelector('#username').value,
@@ -64,7 +116,7 @@ async function fixtures(sites, signIns, route) {
       if (!site || !identified || site.password !== fields.get('password')) {
         return html(site?.pages ? form('/sign-in', password, 'Next') : plain, {}, 401);
       }
-      if (site['one-time-code']) return html(site.six ? sixForm : codeForm,
+      if (site['one-time-code']) return html(site.spread ? codeSpreadForm(site.spread) : site.six ? sixForm : codeForm,
         {'set-cookie': 'challenge=required; Secure; HttpOnly; Path=/'});
     } else if (pathname !== '/verify' || !site || !await hasCookie('challenge=required') ||
                (site.six ? Array.from({length: 6}, (_, i) => fields.get(`digit-${i}`)).join('') : fields.get('code')) !== site['one-time-code']) {
@@ -88,9 +140,10 @@ async function fixtures(sites, signIns, route) {
           heading.textContent = 'Cross-site request sent';
         } catch { heading.textContent = 'Cross-site request blocked'; }
       });</script>` : '';
-    return html(site?.script ? scriptForm : plain + (site?.mirror ? mirrors : '') + (site?.escapedMirrors ? escapedMirrors : '') + external,
+    return html(site?.script ? scriptForm : plain + (site?.mirror ? mirrors : '') + (site?.escapedMirrors ? escapedMirrors : '') + (site?.fieldSpread ? fieldSpread(site.fieldSpread) : '') + external,
       site?.guest ? {'set-cookie': 'visitor=anonymous; Secure; Path=/'} : {});
   }
+  if (pathname === '/code-fragment') return html(input('fragment', 'Code fragment'));
   if (pathname === '/embedded') return html(plain);
   if (site && ['/entries', '/bridge'].includes(pathname)) {
     if (!await hasCookie('voyage=welcome-aboard')) return html('Not signed in');
