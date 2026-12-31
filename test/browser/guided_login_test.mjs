@@ -8,6 +8,7 @@ const EXTRA = 'https://elsewhere.example';
 const USER = 'seasonal-account';
 const PASS = 'pears-&-plums';
 const CODE = '678901';
+const HIDDEN = '(filled by the vault)';
 const site = (settings = {}) => ({username: USER, password: PASS, ...settings});
 
 async function signIn(t, settings, origins = []) {
@@ -65,6 +66,61 @@ test('the site can distribute a code pasted into the first of six fields', async
   await ask('click', 'Verify');
   assert.equal((await ask('finish')).address, `${PIN}/entries`);
 });
+
+async function spreadCode(t, spread) {
+  const ask = await signIn(t, site({'one-time-code': CODE, spread}));
+  await passwordLogin(ask);
+  await ask('type', 'Device name', 'desk terminal');
+  assert.equal((await fill(ask, 'Digit 1 of 6', 'one-time-code', CODE)).ok, true);
+  const end = Date.now() + 3000;
+  while (Date.now() < end) {
+    const {page} = await ask('look');
+    if (page?.text.includes('Distribution complete')) return {ask, page};
+  }
+  assert.fail('the page did not distribute the code');
+}
+
+for (const spread of ['input', 'timer', 'replacement']) {
+  test(`digit fields stay private after ${spread} distribution`, async t => {
+    const {ask, page} = await spreadCode(t, spread);
+    const fields = page.fields.filter(f => f.label.startsWith('Digit '));
+    assert.deepEqual(fields.map(f => f.value), Array(6).fill(HIDDEN));
+    assert.equal(page.fields.find(f => f.label === 'Reference').value, 'Reference 42');
+    assert.equal(page.fields.find(f => f.label === 'Device name').value, 'desk terminal');
+    assert.equal((await ask('finish')).error, 'not signed in');
+    assert.ok((await ask('type', 'Device name', 'travel terminal')).ok);
+    assert.equal((await ask('look')).page.fields.find(f => f.label === 'Device name').value, 'travel terminal');
+  });
+}
+
+test('a code fragment written into a new same-origin frame stays private and blocks finish', async t => {
+  const {ask, page} = await spreadCode(t, 'frame');
+  assert.equal((await ask('finish')).error, 'not signed in');
+  assert.equal(page.fields.find(f => f.label === 'Code fragment').value, HIDDEN);
+});
+
+test('code digits spread over page text, headings and choice labels are blanked', async t => {
+  const {ask, page} = await spreadCode(t, 'text');
+  assert.deepEqual(page.headings, Array(7).fill(HIDDEN));
+  assert.match(page.text, /\(filled by the vault\)/);
+  assert.ok(!page.text.split('Invoice')[0].replace(/\s/g, '').includes(CODE));
+  assert.match(page.text, /Invoice 96789014/);
+  assert.match(page.text, /Count 42/);
+  const choices = await ask('click', `Retry ${HIDDEN}`);
+  assert.equal(choices.error, 'ambiguous target');
+  assert.deepEqual(choices.choices.map(c => c.label), Array(2).fill(`Retry ${HIDDEN}`));
+  assert.equal(page.fields.filter(f => f.kind === 'button' && f.label === HIDDEN).length, 6);
+});
+
+for (const [field, label, value] of [['username', 'Username', USER], ['password', 'Password', PASS]]) {
+  test(`look hides shortened and transformed ${field} values in other fields`, async t => {
+    const ask = await signIn(t, site({fieldSpread: field}));
+    assert.equal((await fill(ask, label, field, value)).ok, true);
+    const {page} = await ask('look');
+    assert.deepEqual(page.fields.filter(f => ['Prefix', 'Suffix'].includes(f.label)).map(f => f.value), [HIDDEN, HIDDEN]);
+    assert.ok(page.fields.some(f => f.kind === 'button' && f.label === HIDDEN));
+  });
+}
 
 test('a secret mirrored in common encodings stays out of look and handover', async t => {
   const ask = await signIn(t, site({mirror: true}));

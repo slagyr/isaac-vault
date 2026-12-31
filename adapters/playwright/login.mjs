@@ -21,6 +21,7 @@ export async function login(page, context, pin, origins, stop, policy) {
   const secrets = redactor();
   const exportGuard = redactor();
   const shown = new Map();
+  const guardedDocuments = new Map();
   let prepared;
   let passwords = 0;
   let offsite = false;
@@ -78,18 +79,22 @@ export async function login(page, context, pin, origins, stop, policy) {
     return fail(offsite ? OFFSITE : CHANGED);
   }
 
-  async function documents(op) {
-    const {frameTree} = await cdp.send('Page.getFrameTree');
-    const tree = flatten(frameTree);
+  async function documents(op, frameTree) {
+    const tree = flatten(frameTree ?? (await cdp.send('Page.getFrameTree')).frameTree);
+    const guard = guardedDocuments.get(tree[0].loaderId);
+    const command = {op, guarded: Boolean(guard), codeFilled: guard?.codeFilled};
     const pinned = tree.filter(frame => urlOrigin(frame.url) === pin).slice(0, MAX_FRAMES);
-    const snapshots = await Promise.all(pinned.map(async ({id}) => ({frameId: id, ...await inFrame(id, {op})})));
+    const snapshots = await Promise.all(pinned.map(async ({id}) => ({frameId: id, ...await inFrame(id, command)})));
     const fields = snapshots.flatMap(({frameId, token, fields = []}) => fields.map(field => ({frameId, token, ...field})));
-    return {snapshots, fields: fields.slice(0, MAX_CONTROLS), incomplete: pinned.length !== tree.filter(f => urlOrigin(f.url) === pin).length,
+    const exposed = fields.slice(0, MAX_CONTROLS);
+    const labels = secrets.blankLines(exposed.map(field => field.label));
+    exposed.forEach((field, i) => { field.label = labels[i]; });
+    return {snapshots, fields: exposed, incomplete: pinned.length !== tree.filter(f => urlOrigin(f.url) === pin).length,
       foreign: page.frames().some(frame => !origins.includes(urlOrigin(frame.url())))};
   }
 
   function summary(field, number) {
-    return {number, label: secrets.blank(field.label) || field.kind, kind: field.kind};
+    return {number, label: field.label || field.kind, kind: field.kind};
   }
 
   async function look() {
@@ -108,7 +113,7 @@ export async function login(page, context, pin, origins, stop, policy) {
     });
     // Cap only already-redacted strings; returned JSON is also byte-capped at the pipe.
     return {page: {address: secrets.blank(address), title: secrets.blank(title).slice(0, 512),
-      text: secrets.blank(text).slice(0, 6000), headings: headings.map(text => secrets.blank(text).slice(0, 256)),
+      text: secrets.blank(text).slice(0, 6000), headings: secrets.blankLines(headings).map(text => text.slice(0, 256)),
       fields: publicFields.map(field => ({...field, value: field.value.slice(0, 300)}))}};
   }
 
@@ -151,9 +156,20 @@ export async function login(page, context, pin, origins, stop, policy) {
     if (!intent || intent.before !== navigation) return fail(CHANGED);
     const {frameId, token, id, field, audit} = intent;
     if (typeof value !== 'string' || !value.length || value.length > 4096) return fail('vault field unavailable', audit);
-    secrets.add(value);
+    const {frameTree} = await cdp.send('Page.getFrameTree');
+    const {loaderId} = frameTree.frame;
+    let guard = guardedDocuments.get(loaderId);
+    if (!guard) {
+      await documents('remember', frameTree);
+      guard = {codeFilled: false};
+      guardedDocuments.set(loaderId, guard);
+    }
+    if (intent.before !== navigation) return fail(CHANGED);
+    const isCode = field === 'one-time-code';
+    guard.codeFilled ||= isCode;
+    secrets.add(value, {spacedCode: isCode});
     policy.add(field, value);
-    if (field !== 'username') exportGuard.add(value, {token: field === 'one-time-code'});
+    if (field !== 'username') exportGuard.add(value, {token: isCode});
     if (field === 'password') passwords++;
     // Audit labels from before the fill are scrubbed again with the newly read value.
     const result = await inFrame(frameId, {op: 'fill', token, id, field, value});

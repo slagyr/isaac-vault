@@ -1,6 +1,6 @@
 // Serialized into Chromium's isolated world. Its state is scoped to this
 // execution context/document and not visible to scripts in the page world.
-export function documentCommand({op, pin, token, id, field, value}) {
+export function documentCommand({op, pin, token, id, field, value, guarded, codeFilled}) {
   const fail = error => ({error});
   try {
     if (origin !== pin || location.origin !== pin || top.origin !== pin || top.location.origin !== pin) {
@@ -8,7 +8,8 @@ export function documentCommand({op, pin, token, id, field, value}) {
     }
   } catch { return fail('not the approved site'); }
 
-  const state = globalThis.vaultDocument ??= {token, keys: new WeakMap(), filled: new WeakSet(), next: 0, challenges: new WeakSet()};
+  const hidden = '(filled by the vault)';
+  const state = globalThis.vaultDocument ??= {token, keys: new WeakMap(), filled: new WeakSet(), next: 0, challenges: new WeakSet(), typed: new WeakMap()};
   const root = document.body;
   const bounded = (str, max) => str.length <= max ? str : '';
   const normalize = str => str.replace(/\s+/g, ' ').trim();
@@ -29,16 +30,28 @@ export function documentCommand({op, pin, token, id, field, value}) {
     return result;
   };
   const isButton = el => el.matches('button, a[href], [role=button], input:is([type=button], [type=submit], [type=reset], [type=image])');
+  // Only the worker can establish provenance, before releasing a credential
+  // anywhere in this top-level document. New or replaced elements have no entry.
+  if (op === 'remember') {
+    state.beforeFill ??= new WeakMap(controls().map(el => [el, el.value]));
+    return {ok: true};
+  }
+  const privateValue = (el, value) => {
+    if (state.typed.has(el) && state.typed.get(el) === value) return false;
+    return state.filled.has(el) || (guarded && Boolean(value) && state.beforeFill?.get(el) !== value);
+  };
+
   const label = el => {
     const cited = (el.getAttribute('aria-labelledby') || '').split(/\s+/).slice(0, 8)
       .map(key => document.getElementById(key)?.textContent || '').join(' ');
     const labels = Array.from(el.labels || []).map(label => label.textContent).join(' ');
-    return bounded(normalize(cited.trim() || el.getAttribute('aria-label') || labels.trim() ||
-      (isButton(el) ? el.innerText || el.value || el.getAttribute('alt') : el.placeholder) || ''), 256);
+    const fallback = isButton(el) ? el.innerText ||
+      (el.value && privateValue(el, el.value) ? hidden : el.value) || el.getAttribute('alt') : el.placeholder;
+    return bounded(normalize(cited.trim() || el.getAttribute('aria-label') || labels.trim() || fallback || ''), 256);
   };
-  const editable = el => el.matches('textarea, input') &&
-    (el.localName === 'textarea' || ['text', 'password', 'email', 'tel', 'search', 'url', 'number'].includes(el.type)) &&
-    !el.matches(':disabled, [readonly], [role=button]');
+  const textInput = el => el.localName === 'textarea' || (el.localName === 'input' &&
+    ['text', 'password', 'email', 'tel', 'search', 'url', 'number'].includes(el.type));
+  const editable = el => textInput(el) && !el.matches(':disabled, [readonly], [role=button]');
   const isCode = el => el.autocomplete.toLowerCase().trim().split(/\s+/).at(-1) === 'one-time-code' ||
     [el.name, label(el)].some(text => {
       const words = text.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]/g, ' ');
@@ -48,14 +61,17 @@ export function documentCommand({op, pin, token, id, field, value}) {
   if (op === 'scan' || op === 'look' || op === 'challenge') {
     const elements = controls();
     if (op === 'challenge') return {challenge: elements.some(el =>
-      editable(el) && (el.type === 'password' || state.challenges.has(el) || isCode(el)))};
+      (editable(el) && (el.type === 'password' || state.challenges.has(el) || isCode(el))) ||
+      (codeFilled && textInput(el) && el.value && privateValue(el, el.value)))};
     const fields = elements.slice(0, 60).map(el => {
       if (!state.keys.has(el)) state.keys.set(el, ++state.next);
       const kind = isButton(el) ? 'button' : el.type || el.localName;
       const descriptor = {id: state.keys.get(el), label: label(el), kind};
-      if (op === 'look') descriptor.value = state.filled.has(el) || (state.codeFilled && editable(el) && isCode(el) && el.value)
-        ? '(filled by the vault)' :
-        (kind === 'button' || kind === 'password' ? '' : bounded(el.value || '', 1024));
+      if (op === 'look') {
+        const value = el.value || '';
+        descriptor.value = kind === 'button' ? '' : privateValue(el, value) ? hidden :
+          kind === 'password' ? '' : bounded(value, 1024);
+      }
       return descriptor;
     });
     if (op === 'scan') return {token: state.token, fields};
@@ -97,29 +113,22 @@ export function documentCommand({op, pin, token, id, field, value}) {
     const error = fillRefusal();
     if (error) return fail(error);
     state.filled.add(el);
+    state.typed.delete(el);
     if (field === 'password' || field === 'one-time-code') state.challenges.add(el);
   }
 
   // Multi-box widgets commonly handle paste on the first box. If the site
   // cancels the paste, leave its own distribution alone. Otherwise fill one field.
   if (field === 'one-time-code') {
-    state.codeFilled = true;
-    const candidates = controls().filter(editable);
-    const before = new Map(candidates.map(control => [control, control.value]));
     const clipboardData = new DataTransfer();
     clipboardData.setData('text/plain', value);
     const nativePaste = el.dispatchEvent(new ClipboardEvent('paste', {clipboardData, bubbles: true, cancelable: true}));
-    for (const control of controls().filter(editable)) {
-      if (control.value && before.get(control) !== control.value) {
-        state.filled.add(control);
-        state.challenges.add(control);
-      }
-    }
     if (!nativePaste) return {ok: true};
     if (!el.isConnected || !editable(el)) return fail('page changed; look again');
   }
   const proto = el.localName === 'input' ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
   Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
+  if (op === 'type') state.typed.set(el, value);
   el.dispatchEvent(new InputEvent('input', {bubbles: true, composed: true, inputType: 'insertReplacementText'}));
   el.dispatchEvent(new Event('change', {bubbles: true}));
   return {ok: true};
