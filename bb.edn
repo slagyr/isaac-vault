@@ -18,5 +18,7 @@
   guided-browser {:doc "Exercise guided sign-in in sandboxed Chromium"
                   :task (shell {:extra-env {"PLAYWRIGHT_BROWSERS_PATH" "0"}}
                                "node" "--test" "test/browser/guided_login_test.mjs" "test/browser/egress_test.mjs")}
-  ci {:depends [secrets spec package-spec features approval-browser guided-browser]}
+  adapter-spec {:doc "Test the private 1Password pipe against a fake SDK"
+                :task (shell "node" "--test" "test/onepassword/read_test.mjs")}
+  ci {:depends [secrets spec adapter-spec package-spec features approval-browser guided-browser]}
   hooks:install {:task (shell "git config core.hooksPath .githooks")}}}

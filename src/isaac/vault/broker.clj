@@ -4,6 +4,7 @@
             [isaac.vault.execution :as execution]
             [isaac.vault.grants :as grants]
             [isaac.vault.integrity :as integrity]
+            [isaac.vault.onepassword :as onepassword]
             [isaac.vault.request :as request]
             [isaac.vault.session :as session]
             [isaac.vault.store :as store])
@@ -67,9 +68,19 @@
 (defn- expired? [now {:keys [expires status]}]
   (and (= "pending" status) (<= expires now)))
 
-(defn- read-status [now row]
-  (if (expired? now row) {:status "expired"}
-      (if (= "executing" (:status row)) {:status "pending"} (select-keys row [:status :result]))))
+(defn- read-status [now {:keys [status guided-state authorized-at] :as row}]
+  (let [reply (select-keys row [:status :result])]
+    (cond
+      (expired? now row) {:status "expired"}
+      (= "executing" status) {:status "pending"}
+      guided-state (case @guided-state
+                     :finished (assoc reply :result "sign-in finished")
+                     :closed (assoc reply :result "sign-in closed")
+                     :expired (assoc reply :result "sign-in expired")
+                     (if (<= (+ authorized-at session/LIFETIME_MS) now)
+                       (assoc reply :result "sign-in expired")
+                       reply))
+      :else reply)))
 
 (defn status [broker id]
   (if-let [row (get @(:requests broker) id)] (read-status (now-ms broker) row) {:error "unknown request"}))
@@ -110,17 +121,22 @@
   (let [published? (volatile! false)
         retain! (fn [handle context result guided?]
                   (locking lock
-                    (session/put! sessions handle context row
-                                  (+ (if guided? authorized-at (now-ms broker)) session/LIFETIME_MS)
-                                  (now-ms broker) guided?)
-                    (try
-                      (finish! broker row result)
-                      (vreset! published? true)
-                      (catch Exception e (session/drop! sessions handle) (throw e)))))
+                    (let [row (cond-> row guided? (assoc :guided-state (atom :open)))]
+                      (session/put! sessions handle context row
+                                    (+ (if guided? authorized-at (now-ms broker)) session/LIFETIME_MS)
+                                    (now-ms broker) guided?)
+                      (try
+                        (finish! broker row result)
+                        (vreset! published? true)
+                        (catch Exception e (session/drop! sessions handle :closed) (throw e))))))
         job (merge (select-keys row [:action :params]) (select-keys policy [:ref :pin]))
+        read-options {:id id :clock (:clock broker)
+                      :remaining #(- (+ authorized-at session/LIFETIME_MS) (now-ms broker))}
+        read! (fn ([ref] (onepassword/read! vault ref nil read-options))
+                ([ref fields] (onepassword/read! vault ref fields read-options)))
         result (if (and (= action "login") (:guide! executor))
                  (execution/open-sign-in! executor issue-handle! job retain!)
-                 (execution/run! vault executor issue-handle! job retain!))]
+                 (execution/run! read! executor issue-handle! job retain!))]
     (try
       (when-not @published? (finish! broker row result))
       (:status result)
@@ -134,7 +150,7 @@
                      (transaction! broker #(store/audit! % {:event :session/collected :id id :site (:site params)})))))
 
 (defn guide! [{:keys [sessions vault] :as broker} handle command]
-  (session/guide! sessions handle command #(now-ms broker) vault
+  (session/guide! sessions handle command (:clock broker) vault
                   (fn [{:keys [id params]} op label]
                     (transaction! broker
                       #(store/audit! % (cond-> {:event (keyword "sign-in" op) :id id :site (:site params) :sign-in handle}

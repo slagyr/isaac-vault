@@ -213,7 +213,8 @@ person; only they should decide whether to trust an additional destination.
 When signed in, call `finish` and load the returned path as Playwright
 `storageState` in a new browser context, then open the returned address. If
 `finish` says `not signed in`, continue in the vault browser. A successful
-handover closes it. The file is owned by the agent user and created with mode
+handover closes it. `vault__status` then reports `sign-in finished` without a
+handle; it also reports `sign-in expired` or `sign-in closed` when applicable. The file is owned by the agent user and created with mode
 `0600`; the tool never returns the file contents. Treat the file as a
 credential: do not read it into the model, log it, or commit it. Remove it once
 loaded. All processes running as the agent user can use the session, and
@@ -241,6 +242,34 @@ executor code and SDK installation inaccessible for writes by the agent.
 | `:onepassword` | Map with absolute `:node-path`, `:script-path` (SDK sidecar) and `:references` (each alias maps field keywords to `op://` references). |
 | `:browser` | Playwright configuration below. Mutually exclusive with `:executor-factory`. |
 | `:executor-factory` | Alternative trusted, zero-argument Clojure factory symbol returning the executor's `:navigate!`, `:perform!` (traditional executor) or `:guide!` (guided sign-in), and optional `:close!` functions. |
+
+### Diagnose a 1Password read failure
+
+With the default launchd setup, read the private operator log at
+`/private/var/db/isaac-vault/broker.stderr` as an authorized operator. When
+running `isaac-vault serve` directly, the log is on the broker's stderr;
+keep it out of agent-accessible files or consoles. Each
+`onepassword/read-failed` JSON line contains a timestamp (`time`), the broker
+request ID (`request-id`), the configured field kind (`field`), `attempt` (1 or
+2), and a fixed `category`. Use the request ID to correlate with the separate
+audit log. A later successful retry does not erase the first failure.
+
+| Category | Meaning |
+| --- | --- |
+| `timeout` | The sidecar reached its read deadline or reported a recognized transport timeout. |
+| `refused` | The SDK identified expired or refused authorization. |
+| `rate-limited` | The SDK identified a service rate limit. |
+| `network` | A recognized transport or name-resolution error. |
+| `not-found` | The requested field, section, item or vault could not be found. |
+| `no-value` | The field was empty or did not provide a usable value (including a code the SDK could not generate). |
+| `adapter-failed` | The broker could not read its token or get a usable reply from the sidecar. |
+| `other` | The SDK or private-pipe reply did not identify a recognized category. |
+
+Only `timeout`, `network`, `rate-limited`, and `other` get one retry, after
+200 ms and within the remaining sign-in time. A code is read afresh. This
+retries the read, not the browser operation. If the read still fails, the
+agent sees only `the vault could not read that value; try again`, distinct
+from an unsuitable target or page.
 
 ### Configure a browser login
 

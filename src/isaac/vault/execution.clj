@@ -1,6 +1,7 @@
 (ns isaac.vault.execution
   (:refer-clojure :exclude [run!])
   (:require [isaac.vault.approval :as approval]
+            [isaac.vault.onepassword :as onepassword]
             [isaac.vault.session :as session]))
 
 (def FAILED {:status "failed" :result "execution failed" :reason "execution-failed"})
@@ -23,7 +24,9 @@
        (vreset! context (navigate! pin job))
        (if-not (and (approval/https-origin? pin) (= pin (:origin @context)))
          {:status "failed" :result "origin mismatch" :reason "origin-mismatch"}
-         (let [secret (if staged? #(vault ref %) (or (vault ref) (throw (ex-info "vault read failed" {}))))
+         (let [read! (fn [& fields]
+                       (or (apply vault ref fields) (throw (ex-info "vault read unavailable" {:failures {}}))))
+               secret (if staged? read! (read!))
                handle (issue-handle!)
                result (record-success! action (:site params) handle)]
            (perform! @context (assoc job :handle handle) secret)
@@ -31,7 +34,8 @@
              (retain! handle @context result false)
              (vreset! retained? true))
            result))
-       (catch Exception _ FAILED)
+       (catch Exception e
+         (if (contains? (ex-data e) :failures) (assoc FAILED :result onepassword/READ_ANSWER) FAILED))
        (finally
          (when (and @context (not @retained?)) (session/close-context! executor @context)))))))
 

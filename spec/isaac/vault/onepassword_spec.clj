@@ -6,7 +6,7 @@
   (it "resolves only configured field references"
     (let [refs {"fruit-login" {:username "op://private/fruit/user" :password "op://private/fruit/password"}}
           seen (atom nil)
-          vault (sut/vault refs (fn [fields] (reset! seen fields) {:username "peach" :password "pips"}))]
+          vault (sut/vault refs (fn [fields _] (reset! seen fields) {:username {:value "peach"} :password {:value "pips"}}))]
       (should= {:username "peach" :password "pips"} (vault "fruit-login"))
       (should= (refs "fruit-login") @seen)
       (should-be-nil (vault "op://private/an-unmapped-item/password"))))
@@ -17,9 +17,9 @@
   (it "resolves a fresh one-time code on every read"
     (let [reads (atom [])
           vault (sut/vault {"fruit-login" {:one-time-code "op://private/fruit/code"}}
-                           (fn [fields]
+                           (fn [fields _]
                              (swap! reads conj fields)
-                             {:one-time-code (str (count @reads))}))]
+                             {:one-time-code {:value (str (count @reads))}}))]
       (should= {:one-time-code "1"} (vault "fruit-login"))
       (should= {:one-time-code "2"} (vault "fruit-login"))
       (should= (repeat 2 {:one-time-code "op://private/fruit/code?attribute=otp"}) @reads)))

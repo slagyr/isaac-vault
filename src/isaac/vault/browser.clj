@@ -2,6 +2,7 @@
   (:require [isaac.vault.approval :as approval]
             [isaac.vault.integrity :as integrity]
             [isaac.vault.json :as json]
+            [isaac.vault.onepassword :as onepassword]
             [isaac.vault.request :as request])
   (:import (java.io BufferedInputStream ByteArrayInputStream ByteArrayOutputStream InputStream)
            (java.lang ProcessBuilder$Redirect ProcessHandle)
@@ -115,7 +116,7 @@
         (let [value (try (read! (keyword with)) (catch Exception _ nil))]
           (if (and (string? value) (not-empty value))
             (exchange! context {:op "fill" :value value})
-            (assoc (select-keys prepared ["label"]) "error" "vault field unavailable")))
+            {"error" onepassword/READ_ANSWER}))
         prepared))
     (exchange! context (cond-> {:op op} on (assoc :on on) (some? with) (assoc :value with)))))
 
