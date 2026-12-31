@@ -1,0 +1,126 @@
+// Serialized into Chromium's isolated world. Its state is scoped to this
+// execution context/document and not visible to scripts in the page world.
+export function documentCommand({op, pin, token, id, field, value}) {
+  const fail = error => ({error});
+  try {
+    if (origin !== pin || location.origin !== pin || top.origin !== pin || top.location.origin !== pin) {
+      return fail('not the approved site');
+    }
+  } catch { return fail('not the approved site'); }
+
+  const state = globalThis.vaultDocument ??= {token, keys: new WeakMap(), filled: new WeakSet(), next: 0, challenges: new WeakSet()};
+  const root = document.body;
+  const bounded = (str, max) => str.length <= max ? str : '';
+  const normalize = str => str.replace(/\s+/g, ' ').trim();
+  const visible = el => {
+    const rect = el.getBoundingClientRect();
+    return el.isConnected && rect.width > 0 && rect.height > 0 && el.checkVisibility({visibilityProperty: true});
+  };
+  const controlSelector = 'input:not([type=hidden]), textarea, button, select, a[href], [role=button]';
+  const controls = () => {
+    const result = [];
+    const walker = document.createTreeWalker(root || document, NodeFilter.SHOW_ELEMENT);
+    for (let el, n = 0; n < 12000 && (el = walker.nextNode()); n++) {
+      if (el.matches(controlSelector) && visible(el)) result.push(el);
+      if (el.shadowRoot) {
+        for (const nested of el.shadowRoot.querySelectorAll(controlSelector)) if (visible(nested)) result.push(nested);
+      }
+    }
+    return result;
+  };
+  const isButton = el => el.matches('button, a[href], [role=button], input:is([type=button], [type=submit], [type=reset], [type=image])');
+  const label = el => {
+    const cited = (el.getAttribute('aria-labelledby') || '').split(/\s+/).slice(0, 8)
+      .map(key => document.getElementById(key)?.textContent || '').join(' ');
+    const labels = Array.from(el.labels || []).map(label => label.textContent).join(' ');
+    return bounded(normalize(cited.trim() || el.getAttribute('aria-label') || labels.trim() ||
+      (isButton(el) ? el.innerText || el.value || el.getAttribute('alt') : el.placeholder) || ''), 256);
+  };
+  const editable = el => el.matches('textarea, input') &&
+    (el.localName === 'textarea' || ['text', 'password', 'email', 'tel', 'search', 'url', 'number'].includes(el.type)) &&
+    !el.matches(':disabled, [readonly], [role=button]');
+  const isCode = el => el.autocomplete.toLowerCase().trim().split(/\s+/).at(-1) === 'one-time-code' ||
+    [el.name, label(el)].some(text => {
+      const words = text.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]/g, ' ');
+      return /\b(?:otp\d*|totp\d*|2fa|mfa|(?:one\s*time|sign\s*in|login|verification|security|authentication|authenticator|confirmation|access)\s+(?:code|pin)\d*)\b/i.test(words);
+    });
+
+  if (op === 'scan' || op === 'look' || op === 'challenge') {
+    const elements = controls();
+    if (op === 'challenge') return {challenge: elements.some(el =>
+      editable(el) && (el.type === 'password' || state.challenges.has(el) || isCode(el)))};
+    const fields = elements.slice(0, 60).map(el => {
+      if (!state.keys.has(el)) state.keys.set(el, ++state.next);
+      const kind = isButton(el) ? 'button' : el.type || el.localName;
+      const descriptor = {id: state.keys.get(el), label: label(el), kind};
+      if (op === 'look') descriptor.value = state.filled.has(el) || (state.codeFilled && editable(el) && isCode(el) && el.value)
+        ? '(filled by the vault)' :
+        (kind === 'button' || kind === 'password' ? '' : bounded(el.value || '', 1024));
+      return descriptor;
+    });
+    if (op === 'scan') return {token: state.token, fields};
+    const headings = [...document.querySelectorAll('h1,h2,h3,h4,h5,h6,[role=heading]')].slice(0, 16)
+      .filter(visible).map(el => bounded(normalize(el.innerText || el.textContent), 512));
+    return {token: state.token, fields, headings, title: bounded(document.title, 512), text: bounded(root?.innerText || '', 16000)};
+  }
+
+  if (state.token !== token) return fail('page changed; look again');
+  const el = controls().find(candidate => state.keys.get(candidate) === id);
+  if (!el) return fail('page changed; look again');
+  if (op === 'click') {
+    if (el.matches(':disabled')) return fail('field unavailable');
+    el.click();
+    return {ok: true};
+  }
+  if (!editable(el)) return fail('field unavailable');
+  function fillRefusal() {
+    if (field === 'password' && el.type !== 'password') return 'not a password field';
+    if (!el.form) return;
+    const actions = [el.form.action, ...Array.from(el.form.elements).filter(b =>
+      ['submit', 'image'].includes(b.type) && b.hasAttribute('formaction')).map(b => b.formAction)];
+    if (actions.some(action => {
+      const url = new URL(action, location.href);
+      return url.origin !== pin || url.username || url.password;
+    })) return 'unsafe form destination';
+  }
+  if (op !== 'type') {
+    const error = fillRefusal();
+    if (error) return fail(error);
+    if (op === 'prepare') return {ready: true};
+  }
+  el.focus();
+  if (!el.isConnected || el.ownerDocument !== document || !editable(el) || location.origin !== pin || top.location.origin !== pin) {
+    return fail('page changed; look again');
+  }
+  if (op === 'fill') {
+    // Focus handlers can change the input or its form before it receives the value.
+    const error = fillRefusal();
+    if (error) return fail(error);
+    state.filled.add(el);
+    if (field === 'password' || field === 'one-time-code') state.challenges.add(el);
+  }
+
+  // Multi-box widgets commonly handle paste on the first box. If the site
+  // cancels the paste, leave its own distribution alone. Otherwise fill one field.
+  if (field === 'one-time-code') {
+    state.codeFilled = true;
+    const candidates = controls().filter(editable);
+    const before = new Map(candidates.map(control => [control, control.value]));
+    const clipboardData = new DataTransfer();
+    clipboardData.setData('text/plain', value);
+    const nativePaste = el.dispatchEvent(new ClipboardEvent('paste', {clipboardData, bubbles: true, cancelable: true}));
+    for (const control of controls().filter(editable)) {
+      if (control.value && before.get(control) !== control.value) {
+        state.filled.add(control);
+        state.challenges.add(control);
+      }
+    }
+    if (!nativePaste) return {ok: true};
+    if (!el.isConnected || !editable(el)) return fail('page changed; look again');
+  }
+  const proto = el.localName === 'input' ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
+  Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
+  el.dispatchEvent(new InputEvent('input', {bubbles: true, composed: true, inputType: 'insertReplacementText'}));
+  el.dispatchEvent(new Event('change', {bubbles: true}));
+  return {ok: true};
+}

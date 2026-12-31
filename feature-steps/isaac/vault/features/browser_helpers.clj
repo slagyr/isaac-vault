@@ -16,7 +16,21 @@
 (defn redirect! [origin target] (g/assoc-in! [:practice-sites origin :redirect] target))
 (defn embed! [origin target] (g/assoc-in! [:practice-sites origin :embed] target))
 (defn extra-cookie! [origin target] (g/assoc-in! [:practice-sites origin :extra-cookie] target))
-(defn collect! [id] (helpers/agent-call! {:op "session" :id id}))
+(defn pages! [origin] (g/assoc-in! [:practice-sites origin :pages] true))
+
+(defn work! [id {:keys [headers rows]}]
+  (doseq [row rows
+          :let [{:strs [do on with]} (zipmap headers row)]]
+    (helpers/agent-call! (cond-> {:op do :id id}
+                           (not-empty on) (assoc :on (or (parse-long on) on))
+                           (= do "fill") (assoc :with with)
+                           (= do "type") (assoc :with with)))))
+
+(defn fields [{:keys [headers rows]}]
+  (let [fields (get-in (g/get :agent) [:page "fields"])]
+    (doseq [row rows
+            :let [{:strs [field value]} (zipmap headers row)]]
+      (g/should= [value] (mapv #(get % "value") (filter #(= field (get % "label")) fields))))))
 
 (defn signed-in! [url username]
   (let [session (g/get-in [:agent :session])]

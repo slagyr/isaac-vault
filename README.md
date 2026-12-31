@@ -17,7 +17,8 @@ bb ci
 ```
 
 The browser scenarios use real sandboxed headless Chromium with locally
-intercepted practice pages, a fake vault, and signed software passkeys. They
+intercepted practice pages and real loopback HTTPS fixtures, a fake vault,
+and signed software passkeys. They
 do not contact live sites or 1Password. `bb approval-browser` runs the real
 approval page and daemon over loopback HTTPS in Chromium and WebKit. WebKit
 is test-only; the installed release still contains only Chromium. Playwright
@@ -198,13 +199,25 @@ crew's tool policy to expose `vault__request`, `vault__status`, and
 exact HTTPS approval origin is configured. To override the socket path,
 set `:socket-path` in their respective entries under `:tools` in Isaac's config.
 
-Pass the approved login's `s-…` handle to `vault__session` within five minutes.
-Load the returned path as Playwright `storageState` in a new browser context.
-The file is owned by the agent user and created with mode `0600`; the tool
-returns only status and path. Treat the file as a credential: do not read it
-into the model, log it, or commit it. Remove it once loaded. All processes
-running as the agent user can use the session, and neither the broker lease
-nor key revocation ends it at the site.
+Pass the approved login's `s-…` handle to `vault__session` within five minutes
+of approval. Start with `{"id":"s-…","op":"look"}`. It returns the current
+address, headings, page text and numbered controls. Use `click` to press a
+button or follow a link, `type` for ordinary text, and `fill` with `username`,
+`password` or `one-time-code` to have the vault fill one field. For example,
+`{"id":"s-…","op":"fill","on":"Password","with":"password"}`. `on` can be
+an unambiguous label or a number from the most recent `look`. Look again after
+a page change. No scripts, developer tools, screenshots or downloads are
+available through this tool. If the reply lists `blocked` origins, tell your
+person; only they should decide whether to trust an additional destination.
+
+When signed in, call `finish` and load the returned path as Playwright
+`storageState` in a new browser context, then open the returned address. If
+`finish` says `not signed in`, continue in the vault browser. A successful
+handover closes it. The file is owned by the agent user and created with mode
+`0600`; the tool never returns the file contents. Treat the file as a
+credential: do not read it into the model, log it, or commit it. Remove it once
+loaded. All processes running as the agent user can use the session, and
+neither the broker lease nor key revocation ends it at the site.
 
 ## Run without the installer
 
@@ -227,13 +240,16 @@ executor code and SDK installation inaccessible for writes by the agent.
 | `:policy` | Map keyed by `[action site]` strings. Each value has `:tier`, `:pin` (exact HTTPS origin), and `:ref` (vault alias). `:lease` additionally requires `:lease-seconds`; checkout accepts only `:per-use`. |
 | `:onepassword` | Map with absolute `:node-path`, `:script-path` (SDK sidecar) and `:references` (each alias maps field keywords to `op://` references). |
 | `:browser` | Playwright configuration below. Mutually exclusive with `:executor-factory`. |
-| `:executor-factory` | Alternative trusted, zero-argument Clojure factory symbol returning the executor's `:navigate!`, `:perform!` and optional `:close!` functions. |
+| `:executor-factory` | Alternative trusted, zero-argument Clojure factory symbol returning the executor's `:navigate!`, `:perform!` (traditional executor) or `:guide!` (guided sign-in), and optional `:close!` functions. |
 
 ### Configure a browser login
 
 A site's `:policy` entry pins the exact HTTPS origin and selects a vault alias.
-The browser config is keyed by that entry's site label. For example (paths and
-selectors are illustrative):
+The browser config is keyed by that entry's site label. Only a starting path
+is needed. Optional `:origins` lists exact additional trusted HTTPS origins:
+the browser may navigate there and the proxy does not filter their request
+contents. Credentials can only be filled on the primary `:pin`, and native
+forms containing a fill cannot submit to a different origin. For example:
 
 ```clojure
 {:policy {["login" "logbook"] {:tier :lease :lease-seconds 900
@@ -245,20 +261,34 @@ selectors are illustrative):
                                        :one-time-code "op://vault/logbook/otp-field"}}}
  :browser {:node-path "/trusted/node"
            :script-path "/trusted/playwright/browser.mjs"
-           :sites {"logbook" {:path "/sign-in"
-                              :credentials {:username "#username" :password "#password" :submit "#continue"}
-                              :one-time-code {:code "#code" :submit "#verify"}
-                              :success "#signed-in"}}}}
+           :sites {"logbook" {:path "/sign-in"}}}}
 ```
 
-Use CSS selectors and a visible success element in the top page that appears
-only after login. Each stage must be a same-origin HTML POST form with named
-inputs and a submit control; keep login and proof on the pinned HTTPS origin.
-`:one-time-code` is optional; omit the stage and field for sites that do not
-need it. The adapter requests `?attribute=otp` from 1Password to obtain the
-current code (never the seed), after checking the second form and immediately
-before filling it. WebAuthn at the destination, SMS codes, cross-origin SSO,
-and checkout are not supported by this executor. Only configure trusted sites.
+Delete `:credentials`, `:one-time-code`, and `:success` under `:browser :sites`
+from older configs. Keep `:one-time-code` in the **vault reference** if the site
+uses it. At each code fill, the broker asks 1Password for the current code
+(`?attribute=otp`), never the seed. Normal forms and script-submitted forms are
+supported; the vault checks the top page, field document and form destination
+before each fill. Supporting resources can load from unlisted public HTTPS
+origins before and after a fill. The local HTTPS proxy inspects outgoing
+URLs, headers, bodies and WebSocket messages; after a password or code fill,
+it refuses an unlisted request carrying a recognized representation or one
+it cannot inspect. The proxy verifies upstream TLS independently and connects
+only to checked DNS answers. Private, loopback and link-local addresses are
+refused except on the exact primary origin when it initially resolves there.
+Leaving the listed origins in the top page still closes the browser. The site
+and the scripts it runs can read entered values; the proxy cannot reliably
+recognize a password or code that those scripts disguise or split.
+Destination passkeys, push approval, CAPTCHA, and checkout are not supported
+by this executor.
+
+`finish` uses a conservative heuristic, not site-specific proof: it waits for
+visible editable password and recognizable sign-in code fields to be gone
+and requires a secure host-only cookie or local storage for the pin. It refuses
+an export containing a recognized password or whole code token, but permits a
+remembered username. `look` still blanks all vault-filled values, ignoring
+case and recognizing common URL, HTML, base64 and single/double JSON escapes.
+A filled field stays blanked even if its type changes.
 
 The browser worker runs as the broker user with Chromium sandboxing enabled,
 a new context and private home/temporary directory per login, and a cleared
@@ -274,12 +304,17 @@ using real credentials. See [the threat model](THREAT_MODEL.md) for residuals.
   with one reply. Send `{"op":"request","action":"login","params":{"site":"SITE"}}`
   or `{"op":"status","id":"req-1"}`. Checkout additionally requires a positive
   integer `max` in whole dollars. Approved status includes a broker-generated
-  result with a session handle. `{"op":"session","id":"s-1"}` redeems an
-  approved browser login at most once, returning `{"session":{"cookies":[],"origins":[]}}`
-  with the actual site state. Only secure host-only cookies for the pinned host
-  and local storage for the exact pinned origin are exported; an expired or
-  already used handle returns `{"error":"unknown session"}`. Passwords and
-  codes are not part of the API.
+  result with a sign-in handle. Send `{"op":"look","id":"s-1"}`, then
+  `click` with `on`, `type` with `on` and `with`, or `fill` with `on` and a vault
+  field name in `with`. `{"op":"finish","id":"s-1"}` hands over
+  `{"address":"https://site.example/home","session":{"cookies":[],"origins":[]}}`
+  and closes the sign-in. Only secure host-only cookies for the pinned host and
+  local storage for the exact pinned origin are exported. An expired or already
+  used handle returns `{"error":"unknown session"}`. Ordinary messages are
+  limited to 64 KiB, and only a session handover reply can reach 1 MiB.
+  Replies can include a `blocked` array with HTTPS origins only, never paths
+  or queries. `blockedDestinationRedacted: true` means an origin was withheld
+  because it would itself expose a vault value.
 * **Client:** `GET /pending`, `GET /challenge/{id}` for WebAuthn get options,
   `POST /approve/{id}` with the browser's assertion JSON, and `POST /deny/{id}`.
   `GET /` and `GET /approval/{id}` serve the waiting list and a pending request
@@ -293,7 +328,10 @@ using real credentials. See [the threat model](THREAT_MODEL.md) for residuals.
   an accepted assertion can still produce a failed agent action.
 * **Audit:** collect daemon stdout in an independent append-only sink. Each
   committed event emits a JSON checkpoint with `seq` and `digest`. A
-  `:session/collected` event records the request ID and site, not session state.
+  `:sign-in/look`, `:sign-in/click`, `:sign-in/type`, `:sign-in/fill` and
+  `:sign-in/finish` record the session, request and site, with a scrubbed
+  resolved field label where applicable. Look is recorded only once per
+  sign-in. No typed text, vault value or session state is audited.
   `clojure -M:broker verify-audit "$VAULT_CONFIG" [SEQUENCE DIGEST]` verifies
   the SQLite chain against an optional independently witnessed checkpoint.
   It exits nonzero and identifies the first inconsistent entry when verification

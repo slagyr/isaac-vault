@@ -33,7 +33,7 @@
                                     (case (:op message)
                                       "request" {"id" "req-19" "status" "approved"}
                                       "status" {"id" "req-19" "status" "approved"}
-                                      "session" {"session" {"cookies" [] "origins" []}}))])
+                                      "finish" {"session" {"cookies" [] "origins" []} "address" "https://orchard.example/entries"}))])
 
   (it "requests login without sending turn metadata to the broker"
     (let [result (execute-for-turn "vault__request" sut/request-tool {"action" "login" "site" "orchard"})]
@@ -57,13 +57,13 @@
       (should= [[SOCKET {:op "status" :id "req-19"}]] @@calls)))
 
   (it "collects a browser session without sending turn metadata to the broker"
-    (let [result (execute-for-turn "vault__session" sut/session-tool {"id" "s-1"})
+    (let [result (execute-for-turn "vault__session" sut/session-tool {"id" "s-1" "op" "finish"})
           {:strs [status path]} (json/parse-string result)
           file (some-> path (Path/of (make-array String 0)))]
       (try
         (should= "session collected" status)
         (should= {"cookies" [] "origins" []} (json/parse-string (Files/readString file)))
-        (should= [[SOCKET {:op "session" :id "s-1"}]] @@calls)
+        (should= [[SOCKET {:op "finish" :id "s-1"}]] @@calls)
         (finally
           (when file (Files/deleteIfExists file))))))
   )

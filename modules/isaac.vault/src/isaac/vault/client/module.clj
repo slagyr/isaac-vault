@@ -14,6 +14,7 @@
            (java.time Duration)))
 
 (def MAX_REPLY_BYTES 65536)
+(def MAX_SESSION_BYTES (* 1024 1024))
 (def DEFAULT_SOCKET "/private/var/db/isaac-vault/socket/agent.sock")
 (def LAUNCHER "/usr/local/bin/isaac-vault")
 (def TIMEOUT (Duration/ofSeconds 25))
@@ -68,9 +69,14 @@
   (with-open [socket (SocketChannel/open StandardProtocolFamily/UNIX)]
     (.connect socket (UnixDomainSocketAddress/of path))
     (.write (Channels/newOutputStream socket) (.getBytes (str (json/generate-string request) "\n") StandardCharsets/UTF_8))
-    (let [data (.readNBytes (Channels/newInputStream socket) (inc MAX_REPLY_BYTES))]
-      (when (> (alength data) MAX_REPLY_BYTES) (throw (ex-info "invalid broker reply" {})))
-      (json/parse-string (String. data StandardCharsets/UTF_8)))))
+    (let [handover? (#{"finish" "session"} (:op request))
+          limit (if handover? MAX_SESSION_BYTES MAX_REPLY_BYTES)
+          data (.readNBytes (Channels/newInputStream socket) (inc limit))]
+      (when (> (alength data) limit) (throw (ex-info "invalid broker reply" {})))
+      (let [reply (json/parse-string (String. data StandardCharsets/UTF_8))]
+        (when (and (> (alength data) MAX_REPLY_BYTES) (not (and handover? (map? (get reply "session")))))
+          (throw (ex-info "invalid broker reply" {})))
+        reply))))
 
 (defn- approval-link [{:strs [id status]}]
   (when (and (= "pending" status) (request-id? id))
@@ -121,22 +127,62 @@
       (str (.toAbsolutePath path))
       (catch Exception e (Files/deleteIfExists path) (throw e)))))
 
-(defn- collect-session [socket-path id]
+(def SIGN_IN_ARGS {"look" #{} "click" #{"on"} "type" #{"on" "with"} "fill" #{"on" "with"} "finish" #{}})
+(def SAFE_ERRORS #{"unknown session" "not signed in" "not the approved site" "not a password field"
+                   "ambiguous target" "target not found" "look again for numbers" "field unavailable"
+                   "unsafe form destination" "password fill limit reached" "vault field unavailable"
+                   "sign-in response too large" "session contains a vault value" "page changed; look again"
+                   "invalid request" "sign-in unavailable"})
+
+(defn- sign-in-message [{:strs [op id on with] :as args}]
+  (when-let [fields (get SIGN_IN_ARGS op)]
+    (when (and (string? id) (re-matches #"s-[A-Za-z0-9_-]{1,64}" id)
+               (= (into #{"id" "op"} fields) (set (keys args))))
+      (cond-> {:id id :op op} (fields "on") (assoc :on on) (fields "with") (assoc :with with)))))
+
+(defn- blocked-origin? [value]
+  (try (and (string? value) (https-origin! value))
+       (catch Exception _ false)))
+
+(defn- egress-notices [{:strs [blocked blockedDestinationRedacted]}]
+  (let [origins (when (vector? blocked) (filterv blocked-origin? blocked))]
+    (cond-> {}
+      (seq origins) (assoc "blocked" origins)
+      (true? blockedDestinationRedacted) (assoc "blockedDestinationRedacted" true))))
+
+(defn- sign-in-call [socket-path {:keys [op] :as message}]
   (try
-    (let [reply (socket-call! socket-path {:op "session" :id id})
-          state (get reply "session")]
-      (if (and (= #{"cookies" "origins"} (set (keys state))) (every? vector? (vals state)))
-        (json/generate-string {:status "session collected" :path (write-session! state)})
-        "Vault session unavailable"))
-    (catch Exception _ "Vault session unavailable")))
+    (let [{:strs [session address error] :as reply} (socket-call! socket-path message)
+          notices (egress-notices reply)]
+      (cond
+        (and (= "finish" op) (string? address) (= #{"cookies" "origins"} (set (keys session)))
+             (every? vector? (vals session)))
+        (json/generate-string (merge {:status "session collected" :address address :path (write-session! session)} notices))
+
+        (SAFE_ERRORS error) (json/generate-string (merge (select-keys reply ["error" "choices"]) notices))
+        (and (= "look" op) (map? (get reply "page"))) (json/generate-string (merge (select-keys reply ["page"]) notices))
+        (and (#{"click" "type" "fill"} op) (true? (get reply "ok"))) (json/generate-string (merge {:ok true} notices))
+        :else "Vault sign-in unavailable"))
+    (catch Exception _ "Vault sign-in unavailable")))
 
 (defn session-tool [{:keys [socket-path] :or {socket-path DEFAULT_SOCKET}}]
-  {:description "Collect a Vault login session once. Load the returned private file as browser storage state; do not read or share its contents."
-   :parameters {:type "object" :properties {"id" {:type "string"}} :required ["id"] :additionalProperties false}
-   :handler (fn [{:strs [id]}]
-              (if (and (string? id) (re-matches #"s-[A-Za-z0-9_-]{1,64}" id))
-                (collect-session socket-path id)
-                "Invalid Vault session ID"))})
+  {:description (str "Guide an approved Vault sign-in. Request login and wait for approval; copy the s- handle from status. "
+                     "Use look to read the address, text and numbered controls. Use click with on, or type ordinary text "
+                     "with on and with. Use fill with on and with=username, password or one-time-code; the vault reads "
+                     "and types it without showing it to you. Target a visible label or a number from the latest look. "
+                     "Look again after each page change. A blocked reply lists HTTPS origins stopped for carrying a vault value; "
+                     "tell your person and let them decide whether to list the destination. "
+                     "When signed in, call finish and load the returned private file "
+                     "as Playwright storageState in a new browser, then open the returned address. Do not read or share "
+                     "the file; delete it once loaded. The sign-in expires five minutes after approval.")
+   :parameters {:type "object" :required ["id" "op"] :additionalProperties false
+                :properties {"id" {:type "string"} "op" {:type "string" :enum ["look" "click" "type" "fill" "finish"]}
+                             "on" {:anyOf [{:type "string"} {:type "integer" :minimum 1}]}
+                             "with" {:type "string"}}}
+   :handler (fn [args]
+              (let [args (dissoc args "session_key" "caller_crew" "turn_cwd" "request_id" "progress!" "crew" "state_dir"
+                                 :session_key :caller_crew :turn_cwd :request_id :progress! :crew :state_dir)]
+                (if-let [message (sign-in-message args)] (sign-in-call socket-path message) "Invalid Vault sign-in command")))})
 
 (defn launch! [id]
   (let [builder (doto (ProcessBuilder. ^java.util.List [LAUNCHER "approve" id]) .inheritIO)]

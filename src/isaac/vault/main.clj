@@ -1,6 +1,7 @@
 (ns isaac.vault.main
   (:require [clojure.java.io :as io]
             [isaac.vault.admin :as admin]
+            [isaac.vault.browser :as browser]
             [isaac.vault.config :as config]
             [isaac.vault.daemon :as daemon]
             [isaac.vault.deployment :as deployment]
@@ -111,6 +112,9 @@
                  "witness" (if (or (and (= "check" file) (#{2 3} (count argv)))
                                    (and (= "collect" file) (= 4 (count argv)))) (witness! (rest argv)) (usage!))
                  (usage!))
-               (catch Exception _
-                 (binding [*out* *err*] (println "vault operation failed")) 1))]
+               (catch Exception e
+                 (binding [*out* *err*]
+                   (println (if (= ::browser/legacy-site-selectors (:reason (ex-data e)))
+                              browser/LEGACY_SITE_MESSAGE "vault operation failed")))
+                 1))]
     (System/exit code)))
