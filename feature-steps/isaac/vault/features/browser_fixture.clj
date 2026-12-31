@@ -5,11 +5,7 @@
   (:import (java.nio.file Files Path)))
 
 (defn- sites []
-  (into {} (for [[[_action site] {:keys [pin]}] (g/get :policy)]
-             [site (cond-> {:path "/sign-in" :success "#signed-in"
-                            :credentials {:username "#username" :password "#password" :submit "button"}}
-                     (not-empty (g/get-in [:practice-sites pin :one-time-code]))
-                     (assoc :one-time-code {:code "#one-time-code" :submit "button"}))])))
+  (into {} (for [[[_action site] _] (g/get :policy)] [site {:path "/sign-in"}])))
 
 (defn- node-path []
   (or (some (fn [dir]

@@ -38,7 +38,6 @@ Feature: Browser login — the agent reads the page, the vault types the secrets
     And approver key "stella-phone" is registered
     And the broker is running
 
-  @wip
   Scenario: the agent signs in one field at a time and gets a working login
     Given the agent requested:
       | action | login   |
@@ -56,7 +55,6 @@ Feature: Browser login — the agent reads the page, the vault types the secrets
       | finish |          |          |
     Then the collected session opens "https://logbook.marigold.example/entries" signed in as "cordelia"
 
-  @wip
   Scenario: a site that asks on three pages needs no special setup
     Given practice site "https://helm.marigold.example" asks for each part on its own page
     And the agent requested:
@@ -74,7 +72,6 @@ Feature: Browser login — the agent reads the page, the vault types the secrets
       | finish |          |               |
     Then the collected session opens "https://helm.marigold.example/bridge" signed in as "cordelia"
 
-  @wip
   Scenario: the agent sees what it typed, and never what the vault filled
     Given the agent requested:
       | action | login   |
@@ -91,7 +88,6 @@ Feature: Browser login — the agent reads the page, the vault types the secrets
       | Password    | (filled by the vault) |
     And no agent response contains "marmalade-hunter2"
 
-  @wip
   Scenario: showing the password on the page does not show it to the agent
     Given the agent requested:
       | action | login   |
@@ -107,7 +103,6 @@ Feature: Browser login — the agent reads the page, the vault types the secrets
       | Password | (filled by the vault) |
     And no agent response contains "marmalade-hunter2"
 
-  @wip
   Scenario: the password goes only into a password box
     Given the agent requested:
       | action | login   |
@@ -119,7 +114,6 @@ Feature: Browser login — the agent reads the page, the vault types the secrets
     Then the agent response is:
       | error | not a password field |
 
-  @wip
   Scenario: nothing is filled on another site
     Given practice site "https://logbook.marigold.example" redirects its sign-in page to "https://logbook.mallory.example"
     And the agent requested:
@@ -133,7 +127,6 @@ Feature: Browser login — the agent reads the page, the vault types the secrets
       | error | not the approved site |
     And practice site "https://logbook.mallory.example" received 0 sign-ins
 
-  @wip
   Scenario: nothing is filled in a form embedded from another site
     Given practice site "https://logbook.marigold.example" embeds its sign-in form from "https://logbook.mallory.example"
     And the agent requested:
@@ -147,7 +140,6 @@ Feature: Browser login — the agent reads the page, the vault types the secrets
       | error | not the approved site |
     And practice site "https://logbook.mallory.example" received 0 sign-ins
 
-  @wip
   Scenario: there is no sign-in to work before approval
     Given the agent requested:
       | action | login   |
@@ -158,7 +150,6 @@ Feature: Browser login — the agent reads the page, the vault types the secrets
     Then the agent response is:
       | error | unknown session |
 
-  @wip
   Scenario: a finished sign-in is closed to the agent
     Given the agent requested:
       | action | login   |
@@ -174,7 +165,6 @@ Feature: Browser login — the agent reads the page, the vault types the secrets
     Then the agent response is:
       | error | unknown session |
 
-  @wip
   Scenario: a password the site rejects leaves the agent without a session
     Given these practice sites accept:
       | origin                           | username | password      | one-time-code |
@@ -192,7 +182,6 @@ Feature: Browser login — the agent reads the page, the vault types the secrets
     Then the agent response is:
       | error | not signed in |
 
-  @wip
   Scenario: the handed-over session holds only the approved site
     Given practice site "https://logbook.marigold.example" also sets a cookie for "https://ads.example"
     And the agent requested:

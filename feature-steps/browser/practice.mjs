@@ -2,10 +2,34 @@ import {appendFile} from 'node:fs/promises';
 import {run} from '../../adapters/playwright/browser.mjs';
 
 const signedIn = site => `<div id="signed-in">${site.username}</div>`;
-const form = (path, fields) => `<form method="post" action="${path}">${fields.map(([name, type]) =>
-  `<input id="${name}" name="${name}" type="${type}">`).join('')}<button type="submit">Continue</button></form>`;
-const loginForm = form('/sign-in', [['username', 'text'], ['password', 'password']]);
-const codeForm = form('/verify', [['one-time-code', 'text']]);
+const input = (name, label, type = 'text', extra = '') =>
+  `<label>${label}<input id="${name}" name="${name}" type="${type}" ${extra}></label>`;
+const form = (path, fields, button, extra = '') =>
+  `<form method="post" action="${path}">${fields}${extra}<button type="submit">${button}</button></form>`;
+const username = input('username', 'Username', 'text', 'autocomplete="username"');
+const password = input('password', 'Password', 'password', 'autocomplete="current-password"');
+const show = `<button type="button" onclick="document.querySelector('#password').type='text'">Show password</button>`;
+const plain = form('/sign-in', input('device', 'Device name') + username + password, 'Sign in', show);
+const codeForm = form('/verify', input('code', 'Code', 'text', 'autocomplete="one-time-code"'), 'Verify');
+const sixForm = form('/verify', Array.from({length: 6}, (_, i) =>
+  input(`digit-${i}`, 'Code digit', 'text', 'maxlength="1" autocomplete="one-time-code"')).join(''), 'Verify') +
+  `<script>const boxes = [...document.querySelectorAll('input')]; boxes[0].addEventListener('paste', event => {
+    event.preventDefault(); [...event.clipboardData.getData('text/plain')].forEach((digit, i) => { boxes[i].value = digit; });
+  });</script>`;
+const scriptForm = `<section>${username}${password}<button>Sign in</button></section><script>
+  document.querySelector('button').onclick = async () => {
+    const body = new URLSearchParams({username: document.querySelector('#username').value,
+      password: document.querySelector('#password').value});
+    const response = await fetch('/sign-in', {method: 'POST', body});
+    const url = await response.text(); if (response.ok) location.assign(url);
+  };</script>`;
+const mirrors = `<h1></h1><p></p><script>document.querySelector('#password').addEventListener('input', event => {
+  const p = event.target.value;
+  document.title = encodeURIComponent(p);
+  document.querySelector('h1').textContent = btoa(p);
+  document.querySelector('p').textContent = p.replace('&', '&amp;');
+  localStorage.setItem('mirrored', btoa(p));
+});</script>`;
 const cookie = 'voyage=welcome-aboard; Secure; HttpOnly; SameSite=Lax; Path=/';
 const headers = {'content-type': 'text/html'};
 
@@ -13,35 +37,46 @@ async function fixtures(sites, signIns, route) {
   const request = route.request();
   const {origin, pathname} = new URL(request.url());
   const site = sites[origin];
-  const html = (body, extra = {}) => route.fulfill({body, headers: {...headers, ...extra}});
-  // A document redirect still passes through Playwright interception on the next request,
-  // unlike a routed HTTP 302 whose redirect hop may use the network.
-  const redirect = target => html(`<script>location.replace(${JSON.stringify(target)});</script>`);
+  const html = (body, extra = {}, status = 200) => route.fulfill({body, status, headers: {...headers, ...extra}});
+  const redirect = (target, extra) => html(`<script>location.replace(${JSON.stringify(target)});</script>`, extra);
+  const hasCookie = async token => (await request.headerValue('cookie'))?.includes(token);
   if (pathname === '/extra-cookie') return html('', {'set-cookie': cookie});
   if (request.method() === 'POST') {
     const fields = new URLSearchParams(request.postData());
+    if (pathname === '/identify') {
+      if (site?.username !== fields.get('username')) return html(form('/identify', username, 'Next'));
+      return html(form('/sign-in', password, 'Next'), {'set-cookie': 'identified=yes; Secure; HttpOnly; Path=/'});
+    }
     if (pathname === '/sign-in') {
       if (signIns) await appendFile(signIns, `${origin}\n`, {mode: 0o600});
-      if (!site || site.username !== fields.get('username') || site.password !== fields.get('password')) return html('Refused');
-      if (site['one-time-code']) return html(codeForm, {'set-cookie': 'challenge=required; Secure; HttpOnly; Path=/'});
-    } else if (pathname !== '/verify' || !site || fields.get('one-time-code') !== site['one-time-code']) {
-      return html('Refused');
+      const identified = site?.pages ? await hasCookie('identified=yes') : site?.username === fields.get('username');
+      if (!site || !identified || site.password !== fields.get('password')) {
+        return html(site?.pages ? form('/sign-in', password, 'Next') : plain, {}, 401);
+      }
+      if (site['one-time-code']) return html(site.six ? sixForm : codeForm,
+        {'set-cookie': 'challenge=required; Secure; HttpOnly; Path=/'});
+    } else if (pathname !== '/verify' || !site || !await hasCookie('challenge=required') ||
+               (site.six ? Array.from({length: 6}, (_, i) => fields.get(`digit-${i}`)).join('') : fields.get('code')) !== site['one-time-code']) {
+      return html(site?.six ? sixForm : codeForm, {}, 401);
     }
-    const extra = site['extra-cookie'] ? `<iframe src="${site['extra-cookie']}/extra-cookie"></iframe>` : '';
-    const details = site['extra-cookie'] ? '<script>localStorage.setItem("fixture", "captains-log")</script>' : '';
-    return html(signedIn(site) + extra + details, {'set-cookie': cookie});
+    const destination = site.pages ? '/bridge' : '/entries';
+    return site.script ? html(destination, {'set-cookie': cookie}) : redirect(destination, {'set-cookie': cookie});
   }
   if (pathname === '/sign-in') {
     if (site?.redirect) return redirect(`${site.redirect}/sign-in`);
     if (site?.embed) return html(`<iframe src="${site.embed}/sign-in"></iframe>`);
     if (site?.same) return html('<iframe src="/embedded"></iframe>');
-    if (site?.['wrong-action']) return html(loginForm.replace('action="/sign-in"', `action="${site['wrong-action']}/sign-in"`));
-    return html(loginForm);
+    if (site?.['wrong-action']) return html(plain.replace('action="/sign-in"', `action="${site['wrong-action']}/sign-in"`));
+    if (site?.pages) return html(form('/identify', username, 'Next'));
+    return html(site?.script ? scriptForm : plain + (site?.mirror ? mirrors : ''));
   }
-  if (pathname === '/embedded') return html(loginForm);
+  if (pathname === '/embedded') return html(plain);
   if (site && ['/entries', '/bridge'].includes(pathname)) {
-    return request.headerValue('cookie').then(value =>
-      html(value?.includes('voyage=welcome-aboard') ? signedIn(site) : 'Not signed in'));
+    if (!await hasCookie('voyage=welcome-aboard')) return html('Not signed in');
+    const extra = site['extra-cookie'] ? `<iframe src="${site['extra-cookie']}/extra-cookie"></iframe>
+      <script>localStorage.setItem("fixture", "captains-log")</script>` : '';
+    const large = site.large ? '<script>localStorage.setItem("workspace", "w".repeat(80000))</script>' : '';
+    return html(signedIn(site) + extra + large);
   }
   return route.abort();
 }

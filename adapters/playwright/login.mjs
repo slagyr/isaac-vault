@@ -1,127 +1,183 @@
-// Runs only inside the broker's private Playwright worker. No page output is returned.
-const PAGE_TIMEOUT = 15000;
-const refuse = () => { throw new Error('execution failed'); };
-export const urlOrigin = url => new URL(url).origin;
+import {randomUUID} from 'node:crypto';
+import {setTimeout as delay} from 'node:timers/promises';
+import {documentCommand} from './document.mjs';
+import {redactor} from './redact.mjs';
 
-function requireOrigin(frame, pin) {
-  if (frame.isDetached() || urlOrigin(frame.url()) !== pin || urlOrigin(frame.page().url()) !== pin) refuse();
+export function urlOrigin(url) {
+  try { return new URL(url).origin; } catch { return 'null'; }
 }
 
-async function findForm(page, pin, selectors) {
-  // A frame must contain the whole configured stage. Never find a field by
-  // searching across origins, and do not retry a fill in a replacement document.
-  const frames = [];
-  for (const frame of page.frames()) {
-    if (urlOrigin(frame.url()) !== pin) continue;
-    const document = await frame.evaluateHandle(() => document);
-    const matches = await document.evaluate((doc, selectors) => selectors.every(selector => doc.querySelector(selector)), selectors);
-    if (matches) frames.push({frame, document});
-    else await document.dispose();
-  }
-  if (frames.length !== 1) refuse();
-  return frames[0];
-}
+const LABEL = '(filled by the vault)';
+const MAX_FRAMES = 12;
+const MAX_CONTROLS = 60;
+const fail = (error, extra) => ({error, ...extra});
+const OFFSITE = 'not the approved site';
+const CHANGED = 'page changed; look again';
 
-// A single synchronous call in the selected *document*, not a Locator lookup
-// followed by a second action that might silently re-resolve after navigation.
-// window.origin checks the frame's security origin (including opaque sandboxed
-// frames); the URL alone cannot distinguish a sandboxed frame from its parent.
-function inDocument(doc, {pin, stage, values, submit}) {
-  if (doc !== document || window.origin !== pin || location.origin !== pin ||
-      top.origin !== pin || top.location.origin !== pin) throw new Error();
-  const button = doc.querySelector(stage.submit);
-  const fields = Object.entries(stage.fields).map(([key, selector]) => [key, doc.querySelector(selector)]);
-  if (!(button instanceof HTMLButtonElement || button instanceof HTMLInputElement) || button.disabled ||
-      button.type !== 'submit' || !button.form) throw new Error();
-  const form = button.form;
-  const action = new URL(button.hasAttribute('formaction') ? button.formAction : form.action);
-  const method = button.hasAttribute('formmethod') ? button.formMethod : form.method;
-  const target = button.getAttribute('formtarget') ?? form.getAttribute('target') ?? '';
-  if (action.origin !== pin || action.username || action.password || method !== 'post' || !['', '_self'].includes(target)) {
-    throw new Error();
-  }
-  const seen = new Set();
-  for (const [key, field] of fields) {
-    if (!(field instanceof HTMLInputElement) || field.form !== form || !field.name || field.readOnly || field.disabled ||
-        seen.has(field) || (key === 'password' && field.type !== 'password')) throw new Error();
-    seen.add(field);
-  }
-  if (submit) return button.click();
-  if (values) {
-    for (const [key, field] of fields) {
-      // No handlers run between filling fields; verify context again before submitting.
-      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(field, values[key]);
-    }
-  }
-}
+function flatten(tree) { return [tree.frame, ...(tree.childFrames || []).flatMap(flatten)]; }
 
-export function login(page, context, pin, site) {
-  let generation = 0;
+export async function login(page, context, pin, origins, stop) {
+  const cdp = await context.newCDPSession(page);
+  const secrets = redactor();
+  const shown = new Map();
   let prepared;
-  let index = 0;
-  let succeeded = false;
-  const sensitive = [];
-  const stages = [site.credentials, ...(site['one-time-code'] ? [site['one-time-code']] : [])];
-  page.on('framenavigated', () => generation++);
-  page.on('framedetached', () => generation++);
-  page.on('frameattached', () => generation++);
+  let passwords = 0;
+  let offsite = false;
+  let navigation = 0;
+  let activity = Date.now();
+  const requests = new Set();
+  const touch = () => { activity = Date.now(); };
+  page.on('request', request => { requests.add(request); touch(); });
+  for (const event of ['requestfinished', 'requestfailed']) {
+    page.on(event, request => { requests.delete(request); touch(); });
+  }
+  page.on('domcontentloaded', touch);
 
-  async function prepare() {
-    if (prepared || index >= stages.length) refuse();
-    requireOrigin(page.mainFrame(), pin);
-    const stage = stages[index];
-    if (await page.locator(site.success).isVisible()) refuse();
-    const before = generation;
-    const {frame, document} = await findForm(page, pin, [...Object.values(stage.fields), stage.submit]);
-    requireOrigin(frame, pin);
-    await document.evaluate(inDocument, {pin, stage});
-    if (generation !== before) refuse();
-    prepared = {frame, document, stage, before};
-    return Object.keys(stage.fields);
+  async function settle() {
+    // A click may start a form navigation, fetch, or same-document update.
+    // Give active requests time to finish without waiting forever for polling sites.
+    const deadline = Date.now() + 2500;
+    touch();
+    while (!offsite && Date.now() < deadline && (requests.size || Date.now() - activity < 160)) await delay(20);
   }
 
-  async function fill(values) {
-    if (!prepared) refuse();
-    const {frame, document, stage, before} = prepared;
-    prepared = null;
-    const keys = Object.keys(stage.fields);
-    if (Object.keys(values).length !== keys.length || keys.some(k => typeof values[k] !== 'string' || !values[k])) refuse();
-    for (const key of keys) if (key !== 'username') sensitive.push(values[key]);
-    requireOrigin(frame, pin);
-    if (generation !== before) refuse();
-    await document.evaluate(inDocument, {pin, stage, values});
-    requireOrigin(frame, pin);
-    if (generation !== before) refuse();
-    await document.evaluate(inDocument, {pin, stage, submit: true});
-    await document.dispose();
-    index++;
-    if (index < stages.length) {
-      const next = stages[index];
-      await page.waitForFunction(selector => !!document.querySelector(selector), Object.values(next.fields)[0], {timeout: PAGE_TIMEOUT});
-    } else {
-      await page.locator(site.success).waitFor({state: 'visible', timeout: PAGE_TIMEOUT});
-      requireOrigin(page.mainFrame(), pin);
-      succeeded = true;
+  function closeOffsite() {
+    if (!offsite) {
+      offsite = true;
+      stop();
     }
   }
+  page.on('framenavigated', frame => {
+    if (frame !== page.mainFrame()) return;
+    navigation++;
+    touch();
+    if (!origins.includes(urlOrigin(frame.url()))) closeOffsite();
+  });
+  // No secondary pages or direct download flow are made available to the agent.
+  context.on('page', popup => { if (popup !== page) void popup.close().catch(() => {}); });
 
-  async function session() {
-    if (!succeeded) refuse();
-    requireOrigin(page.mainFrame(), pin);
+  async function inFrame(frameId, command) {
+    try {
+      const {executionContextId} = await cdp.send('Page.createIsolatedWorld', {frameId, worldName: 'vault-sign-in'});
+      const {result, exceptionDetails} = await cdp.send('Runtime.evaluate', {
+        contextId: executionContextId,
+        expression: `(${documentCommand})(${JSON.stringify({...command, pin, token: command.token || randomUUID()})})`,
+        returnByValue: true,
+      });
+      if (!exceptionDetails && result.value) return result.value;
+    } catch { /* the document disappeared */ }
+    return fail(offsite ? OFFSITE : CHANGED);
+  }
+
+  async function documents(op) {
+    const {frameTree} = await cdp.send('Page.getFrameTree');
+    const tree = flatten(frameTree);
+    const pinned = tree.filter(frame => urlOrigin(frame.url) === pin).slice(0, MAX_FRAMES);
+    const snapshots = await Promise.all(pinned.map(async ({id}) => ({frameId: id, ...await inFrame(id, {op})})));
+    const fields = snapshots.flatMap(({frameId, token, fields = []}) => fields.map(field => ({frameId, token, ...field})));
+    return {snapshots, fields: fields.slice(0, MAX_CONTROLS), incomplete: pinned.length !== tree.filter(f => urlOrigin(f.url) === pin).length,
+      foreign: page.frames().some(frame => !origins.includes(urlOrigin(frame.url())))};
+  }
+
+  function summary(field, number) {
+    return {number, label: secrets.blank(field.label) || field.kind, kind: field.kind};
+  }
+
+  async function look() {
+    const address = page.url();
+    const before = navigation;
+    const {snapshots, fields} = await documents('look');
+    if (navigation !== before || address !== page.url() || !snapshots[0]?.token) return fail(CHANGED);
+    const {title, text, headings} = snapshots[0];
+    shown.clear();
+    const publicFields = fields.map((field, idx) => {
+      const number = idx + 1;
+      const descriptor = summary(field, number);
+      shown.set(number, {...field, generation: before});
+      return {...descriptor, value: field.value === LABEL ? LABEL : secrets.blank(field.value)};
+    });
+    // Cap only already-redacted strings; returned JSON is also byte-capped at the pipe.
+    return {page: {address: secrets.blank(address), title: secrets.blank(title).slice(0, 512),
+      text: secrets.blank(text).slice(0, 6000), headings: headings.map(text => secrets.blank(text).slice(0, 256)),
+      fields: publicFields.map(field => ({...field, value: field.value.slice(0, 300)}))}};
+  }
+
+  async function target(on, accepts) {
+    const {fields, foreign} = await documents('scan');
+    if (typeof on === 'number') {
+      const prior = shown.get(on);
+      if (!prior || prior.generation !== navigation) return fail('look again for numbers');
+      const field = fields.find(f => f.frameId === prior.frameId && f.token === prior.token && f.id === prior.id);
+      return field && accepts(field) ? {field} : fail(CHANGED);
+    }
+    const label = str => str.replace(/\s+/g, ' ').trim().toLowerCase();
+    const choices = fields.flatMap((field, idx) => accepts(field) && label(summary(field).label) === label(on)
+      ? [{field, choice: summary(field, idx + 1)}] : []);
+    if (choices.length !== 1) return choices.length ? fail('ambiguous target', {choices: choices.map(x => x.choice)}) :
+      fail(foreign ? OFFSITE : 'target not found');
+    return {field: choices[0].field};
+  }
+
+  async function interact({op, on, value}) {
+    if (op === 'prepare' && value === 'password' && passwords >= 3) return fail('password fill limit reached');
+    const {field, ...error} = await target(on, f => op === 'click' || f.kind !== 'button');
+    if (!field) return error;
+    const audit = {label: summary(field).label || '(unlabeled)'};
+    const {frameId, token, id} = field;
+    const before = navigation;
+    const result = await inFrame(frameId, {op, token, id, field: value, value});
+    if (result.ready) prepared = {frameId, token, id, field: value, before, audit};
+    if ((op === 'click' || op === 'type') && result.ok) await settle();
+    return {...result, ...audit};
+  }
+
+  async function fill(value) {
+    const intent = prepared;
+    prepared = undefined;
+    if (!intent || intent.before !== navigation) return fail(CHANGED);
+    const {frameId, token, id, field, audit} = intent;
+    if (typeof value !== 'string' || !value.length || value.length > 4096) return fail('vault field unavailable', audit);
+    secrets.add(value);
+    if (field === 'password') passwords++;
+    // Audit labels from before the fill are scrubbed again with the newly read value.
+    const result = await inFrame(frameId, {op: 'fill', token, id, field, value});
+    if (result.ok) await settle();
+    return {...result, label: secrets.blank(audit.label)};
+  }
+
+  async function finish() {
+    const address = page.url();
+    const before = navigation;
+    const {snapshots, incomplete} = await documents('challenge');
+    if (incomplete || !snapshots.length || snapshots.some(doc => doc.challenge !== false)) return fail('not signed in');
     const state = await context.storageState();
     const host = new URL(pin).hostname;
-    const output = {
+    const session = {
       cookies: state.cookies.filter(cookie => cookie.domain === host && cookie.secure && !('partitionKey' in cookie)),
-      origins: state.origins.filter(entry => entry.origin === pin),
+      origins: state.origins.filter(entry => entry.origin === pin && entry.localStorage?.length),
     };
-    // A misconfigured/unsafe site might mirror the value into browser storage.
-    const containsSecret = value => typeof value === 'string'
-      ? sensitive.some(secret => value.includes(secret) || value.includes(encodeURIComponent(secret)))
-      : value !== null && typeof value === 'object' && Object.entries(value).some(pair => pair.some(containsSecret));
-    requireOrigin(page.mainFrame(), pin);
-    if (containsSecret(output)) refuse();
-    return output;
+    if (navigation !== before || page.url() !== address) return fail(offsite ? OFFSITE : CHANGED);
+    if (!session.cookies.length && !session.origins.length) return fail('not signed in');
+    if (secrets.contains(session) || secrets.contains(address)) return fail('session contains a vault value', {closed: true});
+    return {session, address};
   }
 
-  return {prepare, fill, session};
+  async function operate(message) {
+    if (offsite) return fail(OFFSITE, {closed: true});
+    if (urlOrigin(page.url()) !== pin) return fail(OFFSITE);
+    if (message.op !== 'fill') prepared = undefined;
+    try {
+      let response;
+      switch (message.op) {
+        case 'look': response = await look(); break;
+        case 'click': case 'type': case 'prepare': response = await interact(message); break;
+        case 'fill': response = await fill(message.value); break;
+        case 'finish': response = await finish(); break;
+        default: return fail('invalid request');
+      }
+      return offsite ? fail(OFFSITE, {closed: true}) : response;
+    } catch { return fail(offsite ? OFFSITE : CHANGED, offsite ? {closed: true} : {}); }
+  }
+
+  return {operate, closeOffsite, get offsite() { return offsite; }};
 }

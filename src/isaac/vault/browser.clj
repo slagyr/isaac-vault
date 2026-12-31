@@ -1,6 +1,5 @@
 (ns isaac.vault.browser
-  (:require [c3kit.apron.schema :as schema]
-            [isaac.vault.approval :as approval]
+  (:require [isaac.vault.approval :as approval]
             [isaac.vault.integrity :as integrity]
             [isaac.vault.json :as json]
             [isaac.vault.request :as request])
@@ -18,36 +17,32 @@
 
 (defn- fail! [] (throw (ex-info "execution failed" {})))
 (defn- configured? [x] (and (string? x) (<= 1 (count x) 1024)))
-(def SELECTOR {:type :string :validate configured?})
-(def SITE
-  {:path SELECTOR :success SELECTOR
-   :credentials {:type :map :schema {:username SELECTOR :password SELECTOR :submit SELECTOR}}
-   :one-time-code {:type :map :schema {:code SELECTOR :submit SELECTOR}}})
+(def LEGACY_SITE_KEYS #{:credentials :one-time-code :success})
 
 (defn- absolute-path! ^Path [s]
   (let [path (Path/of ^String s (make-array String 0))]
     (when-not (.isAbsolute path) (fail!))
     path))
 
-(defn- site-config! [site]
-  (let [{:keys [path success credentials one-time-code]} (schema/validate! SITE site)
-        uri (URI. path)]
-    (when-not (and (.startsWith ^String path "/") (nil? (.getRawAuthority uri))
-                   (not (.isAbsolute uri)) (not (.startsWith ^String path "//"))
-                   (every? configured? (concat [success] ((juxt :username :password :submit) credentials)))
-                   (or (nil? one-time-code) (every? configured? ((juxt :code :submit) one-time-code))))
-      (fail!))
-    (cond-> {:path path :success success
-             :credentials {:fields (select-keys credentials [:username :password]) :submit (:submit credentials)}}
-      one-time-code (assoc :one-time-code {:fields {:one-time-code (:code one-time-code)}
-                                          :submit (:submit one-time-code)}))))
+(defn- site-config! [{:keys [path origins] :as site}]
+  (when (some #(contains? site %) LEGACY_SITE_KEYS)
+    (throw (ex-info "delete :credentials, :one-time-code and :success from :browser :sites; keep the starting :path" {})))
+  (when-not (and (map? site) (every? #{:path :origins} (keys site)) (configured? path)
+                 (or (nil? origins) (and (vector? origins) (<= (count origins) 8) (every? approval/https-origin? origins))))
+    (fail!))
+  (let [uri (URI. path)]
+    (when-not (and (.startsWith ^String path "/") (not (.startsWith ^String path "//"))
+                   (nil? (.getRawAuthority uri)) (not (.isAbsolute uri))) (fail!)))
+  {:path path :origins (or origins [])})
 
-(defn- read-frame! [^InputStream in]
+(defn- read-frame! [^InputStream in limit]
   (let [buffer (ByteArrayOutputStream.)]
-    (loop [left json/MAX_BODY_BYTES]
+    (loop [left limit]
       (let [b (.read in)]
         (cond
-          (= b 10) (json/read-json (json/read-utf8 (ByteArrayInputStream. (.toByteArray buffer))))
+          (= b 10) (let [reply (json/read-json (json/read-utf8 (ByteArrayInputStream. (.toByteArray buffer)) limit))]
+                     (when (and (> (.size buffer) json/MAX_BODY_BYTES) (not (map? (get reply "session")))) (fail!))
+                     reply)
           (or (= -1 b) (zero? left)) (fail!)
           :else (do (.write buffer b) (recur (dec left))))))))
 
@@ -90,10 +85,10 @@
                          (fn []
                            (let [bytes (integrity/utf8 (str (json/write-json message) "\n"))
                                  out (.getOutputStream process)]
-                             (when (> (alength bytes) json/MAX_BODY_BYTES) (fail!))
+                             (when (> (alength bytes) (if (= "inspect-session" (:op message)) json/MAX_SESSION_BYTES json/MAX_BODY_BYTES)) (fail!))
                              (.write out bytes)
                              (.flush out)
-                             (read-frame! in))))]
+                             (read-frame! in (if (#{"finish" "inspect-session"} (:op message)) json/MAX_SESSION_BYTES json/MAX_BODY_BYTES)))))]
     (Thread/startVirtualThread task)
     (try (.get task IO_TIMEOUT_SECONDS TimeUnit/SECONDS)
          (catch Exception _ (.cancel task true) (fail!)))))
@@ -112,36 +107,31 @@
     (try (assoc worker :origin (get (exchange! worker request) "origin"))
          (catch Exception _ (close! worker) (fail!)))))
 
-(defn- fill-stage! [context field-reader expected]
-  (let [fields (get (exchange! context {:op "prepare"}) "fields")
-        expected-names (into #{} (map name) expected)]
-    (when-not (and (vector? fields) (= (count expected) (count fields)) (= expected-names (set fields))) (fail!))
-    (let [values (field-reader expected)]
-      (when-not (= expected (set (keys values))) (fail!))
-      (when-not (true? (get (exchange! context {:op "fill" :values values}) "ok")) (fail!)))))
+(defn- guide! [context {:keys [op on with]} read!]
+  (if (= op "fill")
+    (let [prepared (exchange! context {:op "prepare" :on on :value with})]
+      (if (true? (get prepared "ready"))
+        (let [value (try (read! (keyword with)) (catch Exception _ nil))]
+          (if (and (string? value) (not-empty value))
+            (exchange! context {:op "fill" :value value})
+            (assoc (select-keys prepared ["label"]) "error" "vault field unavailable")))
+        prepared))
+    (exchange! context (cond-> {:op op} on (assoc :on on) (some? with) (assoc :value with)))))
 
 (defn executor
-  "Use trusted, pinned Node and browser installations. launch-data is an optional fixture seam
-   for local tests, never configured through the agent API or broker EDN file."
+  "Use trusted, pinned Node and browser installations. launch-data is a
+   broker-owned test seam, never supplied through the agent API or broker config."
   ([config] (executor config (constantly nil)))
   ([{:keys [sites] :as config} launch-data]
    (let [worker (install-config! config)
-         sites (try
-                 (when-not (and (map? sites) (seq sites) (every? request/site? (keys sites))) (fail!))
-                 (update-vals sites site-config!)
-                 (catch Exception _ (throw (ex-info "invalid browser site configuration" {}))))
-         site-for #(get sites (get-in % [:params :site]))]
-     {:staged? true
-      :navigate! (fn [pin {:keys [action] :as job}]
-                   (let [site (site-for job)]
+         _ (when-not (and (map? sites) (seq sites) (every? request/site? (keys sites))) (fail!))
+         sites (update-vals sites site-config!)]
+     {:navigate! (fn [pin {:keys [action params]}]
+                   (let [site (get sites (:site params))]
                      (when-not (and (= action "login") site (approval/https-origin? pin)) (fail!))
                      (open-context! worker (merge (select-keys (launch-data) [:fixture])
                                                    {:op "navigate" :pin pin :site site}))))
-      :perform! (fn [context {:keys [pin] :as job} field-reader]
-                  (when-not (= pin (:origin context)) (fail!))
-                  (fill-stage! context field-reader #{:username :password})
-                  (when (:one-time-code (site-for job)) (fill-stage! context field-reader #{:one-time-code})))
-      :session! #(get (exchange! % {:op "session"}) "session")
+      :guide! guide!
       :close! close!})))
 
 (defn -fixture-call! [config message]
