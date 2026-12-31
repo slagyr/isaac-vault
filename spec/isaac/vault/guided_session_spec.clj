@@ -1,10 +1,14 @@
 (ns isaac.vault.guided-session-spec
   (:require [isaac.vault.api :as api]
             [isaac.vault.broker :as broker]
+            [isaac.vault.client.module :as client]
+            [isaac.vault.daemon :as daemon]
             [isaac.vault.json :as json]
             [isaac.vault.store :as store]
             [speclj.core :refer :all])
-  (:import (java.time Instant)))
+  (:import (java.nio.file Files)
+           (java.nio.file.attribute FileAttribute PosixFilePermissions)
+           (java.time Instant)))
 
 (def PIN "https://orchard.example")
 (def STATE {"cookies" [{"name" "orchard" "value" "fruit-session-marker"}] "origins" []})
@@ -74,3 +78,28 @@
                        ["finish" {:with "unneeded"}]]]
       (should= {:error "invalid request"} (operate! @service op args)))
     (should= [] @@reads)))
+
+(describe "Guided sign-in framing"
+  (it "only permits a handover to exceed the ordinary socket reply size"
+    (let [private (PosixFilePermissions/asFileAttribute (PosixFilePermissions/fromString "rwx------"))
+          dir (Files/createTempDirectory "v-" (into-array FileAttribute [private]))
+          socket (str (.resolve dir "agent"))
+          database (.resolve dir "state.db")
+          value (apply str (repeat 80000 "w"))
+          state (assoc STATE "origins" [{"origin" PIN "localStorage" [{"name" "workspace" "value" value}]}])]
+      (try
+        (with-open [service (daemon/start!
+                             {:socket-path socket :db-path (str database) :client-port 0
+                              :agent-user (System/getProperty "user.name") :approval-origin "https://approve.example"
+                              :mac-key (byte-array 32) :issue-handle! (constantly "s-1")
+                              :policy {["login" "orchard"] {:tier :per-use :ref "orchard" :pin PIN}}
+                              :vault (constantly nil)
+                              :executor {:navigate! (fn [pin _] {:origin pin})
+                                         :guide! (fn [_ {:keys [op]} _]
+                                                   (if (= op "finish") {"session" state "address" ADDRESS}
+                                                       {"page" {"text" value}}))}})]
+          (broker/request! (:broker service) "login" {:site "orchard"})
+          (broker/approve-terminal! (:broker service) "req-1" (constantly true))
+          (should= {"error" "sign-in response too large"} (client/socket-call! socket {:op "look" :id "s-1"}))
+          (should= {"session" state "address" ADDRESS} (client/socket-call! socket {:op "finish" :id "s-1"})))
+        (finally (Files/deleteIfExists database) (Files/delete dir))))))

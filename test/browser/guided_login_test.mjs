@@ -56,8 +56,12 @@ test('the site can distribute a code pasted into the first of six fields', async
   const page = (await ask('look')).page;
   assert.equal(page.fields.filter(f => f.label === 'Code digit').length, 6);
   const first = page.fields.find(f => f.label === 'Code digit');
-  assert.equal((await ask('prepare', 'Code digit', 'one-time-code')).error, 'ambiguous target');
+  const ambiguous = await ask('prepare', 'Code digit', 'one-time-code');
+  assert.equal(ambiguous.error, 'ambiguous target');
+  assert.deepEqual(ambiguous.choices.map(field => field.number), page.fields.filter(f => f.label === 'Code digit').map(f => f.number));
   await fill(ask, first.number, 'one-time-code', CODE);
+  const filled = (await ask('look')).page.fields.filter(f => f.label === 'Code digit');
+  assert.deepEqual(filled.map(f => f.value), Array(6).fill('(filled by the vault)'));
   await ask('click', 'Verify');
   assert.equal((await ask('finish')).address, `${PIN}/entries`);
 });
@@ -76,7 +80,7 @@ test('a secret mirrored in common encodings stays out of look and handover', asy
   assert.equal((await ask('finish')).error, 'session contains a vault value');
 });
 
-test('password fills stop at three and form destinations must stay pinned', async t => {
+test('password fills stop at three', async t => {
   const ask = await signIn(t, site());
   for (let n = 0; n < 3; n++) await fill(ask, 'Password', 'password', PASS);
   assert.equal((await ask('prepare', 'Password', 'password')).error, 'password fill limit reached');
@@ -85,4 +89,29 @@ test('password fills stop at three and form destinations must stay pinned', asyn
 test('refuses a form that posts away from the approved site', async t => {
   const ask = await signIn(t, site({'wrong-action': EXTRA}));
   assert.equal((await ask('prepare', 'Password', 'password')).error, 'unsafe form destination');
+});
+
+test('a password shown as text still prevents early handover with a cookie', async t => {
+  const ask = await signIn(t, site({guest: true}));
+  await fill(ask, 'Password', 'password', PASS);
+  await ask('click', 'Show password');
+  assert.equal((await ask('finish')).error, 'not signed in');
+});
+
+test('a number from an earlier page cannot fill a different field', async t => {
+  const ask = await signIn(t, site({pages: true}));
+  const first = (await ask('look')).page.fields.find(f => f.label === 'Username');
+  await fill(ask, first.number, 'username', USER);
+  await ask('click', 'Next');
+  assert.equal((await ask('prepare', first.number, 'password')).error, 'look again for numbers');
+  assert.equal((await ask('look')).page.fields.find(f => f.label === 'Password').kind, 'password');
+});
+
+test('off-list script requests never leave the browser and off-list navigation closes sign-in', async t => {
+  const ask = await signIn(t, site({external: EXTRA}));
+  await fill(ask, 'Password', 'password', PASS);
+  assert.equal((await ask('look')).page.headings[0], 'Cross-site request blocked');
+  const result = await ask('click', 'Leave site');
+  assert.equal(result.error, 'not the approved site');
+  assert.equal(result.closed, true);
 });

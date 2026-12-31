@@ -24,10 +24,19 @@ export async function login(page, context, pin, origins, stop) {
   let passwords = 0;
   let offsite = false;
   let navigation = 0;
+  let lastLook = -1;
   let activity = Date.now();
   const requests = new Set();
   const touch = () => { activity = Date.now(); };
-  page.on('request', request => { requests.add(request); touch(); });
+  page.on('request', request => {
+    requests.add(request);
+    touch();
+    if (request.isNavigationRequest() && !origins.includes(urlOrigin(request.url()))) {
+      // For redirects Playwright only routes the initial request. The CONNECT
+      // guard still denies egress and this listener terminates the sign-in.
+      try { if (request.frame() === page.mainFrame()) closeOffsite(); } catch { /* frame not available */ }
+    }
+  });
   for (const event of ['requestfinished', 'requestfailed']) {
     page.on(event, request => { requests.delete(request); touch(); });
   }
@@ -90,6 +99,7 @@ export async function login(page, context, pin, origins, stop) {
     if (navigation !== before || address !== page.url() || !snapshots[0]?.token) return fail(CHANGED);
     const {title, text, headings} = snapshots[0];
     shown.clear();
+    lastLook = before;
     const publicFields = fields.map((field, idx) => {
       const number = idx + 1;
       const descriptor = summary(field, number);
@@ -111,8 +121,12 @@ export async function login(page, context, pin, origins, stop) {
       return field && accepts(field) ? {field} : fail(CHANGED);
     }
     const label = str => str.replace(/\s+/g, ' ').trim().toLowerCase();
-    const choices = fields.flatMap((field, idx) => accepts(field) && label(summary(field).label) === label(on)
-      ? [{field, choice: summary(field, idx + 1)}] : []);
+    const choices = fields.flatMap(field => {
+      if (!accepts(field) || label(summary(field).label) !== label(on)) return [];
+      const number = lastLook === navigation && [...shown].find(([, prior]) =>
+        prior.frameId === field.frameId && prior.token === field.token && prior.id === field.id)?.[0];
+      return [{field, choice: summary(field, number || undefined)}];
+    });
     if (choices.length !== 1) return choices.length ? fail('ambiguous target', {choices: choices.map(x => x.choice)}) :
       fail(foreign ? OFFSITE : 'target not found');
     return {field: choices[0].field};
@@ -175,7 +189,7 @@ export async function login(page, context, pin, origins, stop) {
         case 'finish': response = await finish(); break;
         default: return fail('invalid request');
       }
-      return offsite ? fail(OFFSITE, {closed: true}) : response;
+      return offsite ? fail(OFFSITE, {closed: true, label: response.label}) : response;
     } catch { return fail(offsite ? OFFSITE : CHANGED, offsite ? {closed: true} : {}); }
   }
 

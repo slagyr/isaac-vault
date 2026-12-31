@@ -18,6 +18,7 @@
 (defn- fail! [] (throw (ex-info "execution failed" {})))
 (defn- configured? [x] (and (string? x) (<= 1 (count x) 1024)))
 (def LEGACY_SITE_KEYS #{:credentials :one-time-code :success})
+(def LEGACY_SITE_MESSAGE "delete :credentials, :one-time-code and :success from :browser :sites; keep the starting :path")
 
 (defn- absolute-path! ^Path [s]
   (let [path (Path/of ^String s (make-array String 0))]
@@ -26,7 +27,7 @@
 
 (defn- site-config! [{:keys [path origins] :as site}]
   (when (some #(contains? site %) LEGACY_SITE_KEYS)
-    (throw (ex-info "delete :credentials, :one-time-code and :success from :browser :sites; keep the starting :path" {})))
+    (throw (ex-info LEGACY_SITE_MESSAGE {:reason ::legacy-site-selectors})))
   (when-not (and (map? site) (every? #{:path :origins} (keys site)) (configured? path)
                  (or (nil? origins) (and (vector? origins) (<= (count origins) 8) (every? approval/https-origin? origins))))
     (fail!))

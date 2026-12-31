@@ -52,7 +52,7 @@ export async function run({routeFixture, fixtureOp} = {}) {
         for (const origin of origins) loginUrl(origin, '/');
         proxy = await egress(routeFixture ? [] : origins);
         browser = await chromium.launch({headless: true, chromiumSandbox: true, timeout: LAUNCH_TIMEOUT,
-          proxy: {server: proxy.server, bypass: proxy.bypass}, args: ['--disable-quic',
+          proxy: {server: proxy.server, bypass: proxy.bypass}, args: ['--disable-quic', '--disable-http2',
             '--force-webrtc-ip-handling-policy=disable_non_proxied_udp']});
         const context = await browser.newContext({acceptDownloads: false, serviceWorkers: 'block'});
         if (routeFixture) await routeFixture(context, message.fixture);
@@ -62,7 +62,6 @@ export async function run({routeFixture, fixtureOp} = {}) {
         await context.route('**/*', async route => {
           const request = route.request();
           if (!origins.includes(urlOrigin(request.url()))) {
-            if (request.isNavigationRequest() && request.frame() === page.mainFrame()) flow.closeOffsite();
             await route.abort();
           } else await route.fallback();
         });

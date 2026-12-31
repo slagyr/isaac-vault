@@ -68,7 +68,16 @@ async function fixtures(sites, signIns, route) {
     if (site?.same) return html('<iframe src="/embedded"></iframe>');
     if (site?.['wrong-action']) return html(plain.replace('action="/sign-in"', `action="${site['wrong-action']}/sign-in"`));
     if (site?.pages) return html(form('/identify', username, 'Next'));
-    return html(site?.script ? scriptForm : plain + (site?.mirror ? mirrors : ''));
+    const external = site?.external ? `<h1>Waiting</h1><a href="${site.external}/extra-cookie">Leave site</a>
+      <script>document.querySelector('#password').addEventListener('input', async event => {
+        const heading = document.querySelector('h1');
+        try {
+          await fetch(${JSON.stringify(site.external + '/extra-cookie')}, {method: 'POST', mode: 'no-cors', body: event.target.value});
+          heading.textContent = 'Cross-site request sent';
+        } catch { heading.textContent = 'Cross-site request blocked'; }
+      });</script>` : '';
+    return html(site?.script ? scriptForm : plain + (site?.mirror ? mirrors : '') + external,
+      site?.guest ? {'set-cookie': 'visitor=anonymous; Secure; Path=/'} : {});
   }
   if (pathname === '/embedded') return html(plain);
   if (site && ['/entries', '/bridge'].includes(pathname)) {

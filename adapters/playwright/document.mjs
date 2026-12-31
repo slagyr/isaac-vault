@@ -8,7 +8,7 @@ export function documentCommand({op, pin, token, id, field, value}) {
     }
   } catch { return fail('not the approved site'); }
 
-  const state = globalThis.vaultDocument ??= {token, keys: new WeakMap(), filled: new WeakSet(), next: 0, code: new WeakSet()};
+  const state = globalThis.vaultDocument ??= {token, keys: new WeakMap(), filled: new WeakSet(), next: 0, challenges: new WeakSet()};
   const root = document.body;
   const bounded = (str, max) => str.length <= max ? str : '';
   const normalize = str => str.replace(/\s+/g, ' ').trim();
@@ -36,19 +36,20 @@ export function documentCommand({op, pin, token, id, field, value}) {
     return bounded(normalize(cited.trim() || el.getAttribute('aria-label') || labels.trim() ||
       (isButton(el) ? el.innerText || el.value || el.getAttribute('alt') : el.placeholder) || ''), 256);
   };
-  const isCode = el => state.code.has(el) || el.autocomplete === 'one-time-code' ||
+  const isCode = el => el.autocomplete === 'one-time-code' ||
     /\b(code|otp|totp|2fa|mfa|verification pin)\b/i.test([el.name, el.id, label(el)].join(' ').replaceAll(/[_-]/g, ' '));
   const editable = el => el.matches('textarea, input:is([type=text], [type=password], [type=email], [type=tel], [type=search], [type=url], [type=number], :not([type]))') &&
     !el.matches(':disabled, [readonly]');
 
   if (op === 'scan' || op === 'look' || op === 'challenge') {
     const elements = controls();
-    if (op === 'challenge') return {challenge: elements.some(el => el.type === 'password' || isCode(el))};
+    if (op === 'challenge') return {challenge: elements.some(el => el.type === 'password' || state.challenges.has(el) || isCode(el))};
     const fields = elements.slice(0, 60).map(el => {
       if (!state.keys.has(el)) state.keys.set(el, ++state.next);
       const kind = isButton(el) ? 'button' : el.type || el.localName;
       const descriptor = {id: state.keys.get(el), label: label(el), kind};
-      if (op === 'look') descriptor.value = state.filled.has(el) ? '(filled by the vault)' :
+      if (op === 'look') descriptor.value = state.filled.has(el) || (state.codeFilled && isCode(el) && el.value)
+        ? '(filled by the vault)' :
         (kind === 'button' || kind === 'password' ? '' : bounded(el.value || '', 1024));
       return descriptor;
     });
@@ -67,31 +68,50 @@ export function documentCommand({op, pin, token, id, field, value}) {
     return {ok: true};
   }
   if (!editable(el)) return fail('field unavailable');
+  function fillRefusal() {
+    if (field === 'password' && el.type !== 'password') return 'not a password field';
+    if (!el.form) return;
+    const actions = [el.form.action, ...Array.from(el.form.elements).filter(b =>
+      ['submit', 'image'].includes(b.type) && b.hasAttribute('formaction')).map(b => b.formAction)];
+    if (actions.some(action => {
+      const url = new URL(action, location.href);
+      return url.origin !== pin || url.username || url.password;
+    })) return 'unsafe form destination';
+  }
   if (op !== 'type') {
-    if (field === 'password' && el.type !== 'password') return fail('not a password field');
-    const form = el.form;
-    if (form) {
-      const actions = [form.action, ...Array.from(form.elements).filter(b =>
-        ['submit', 'image'].includes(b.type) && b.hasAttribute('formaction')).map(b => b.formAction)];
-      if (actions.some(action => {
-        const url = new URL(action, location.href);
-        return url.origin !== pin || url.username || url.password;
-      })) return fail('unsafe form destination');
-    }
+    const error = fillRefusal();
+    if (error) return fail(error);
     if (op === 'prepare') return {ready: true};
+  }
+  el.focus();
+  if (!el.isConnected || el.ownerDocument !== document || !editable(el) || location.origin !== pin || top.location.origin !== pin) {
+    return fail('page changed; look again');
+  }
+  if (op === 'fill') {
+    // Focus handlers can change the input or its form before it receives the value.
+    const error = fillRefusal();
+    if (error) return fail(error);
     state.filled.add(el);
-    if (field === 'one-time-code') state.code.add(el);
+    if (field === 'password' || field === 'one-time-code') state.challenges.add(el);
   }
 
-  el.focus();
-  if (!el.isConnected || el.ownerDocument !== document || !editable(el) ||
-      (field === 'password' && el.type !== 'password')) return fail('page changed; look again');
   // Multi-box widgets commonly handle paste on the first box. If the site
   // cancels the paste, leave its own distribution alone. Otherwise fill one field.
   if (field === 'one-time-code') {
+    state.codeFilled = true;
+    const candidates = controls().filter(editable);
+    const before = new Map(candidates.map(control => [control, control.value]));
     const clipboardData = new DataTransfer();
     clipboardData.setData('text/plain', value);
-    if (!el.dispatchEvent(new ClipboardEvent('paste', {clipboardData, bubbles: true, cancelable: true}))) return {ok: true};
+    const nativePaste = el.dispatchEvent(new ClipboardEvent('paste', {clipboardData, bubbles: true, cancelable: true}));
+    for (const control of controls().filter(editable)) {
+      if (control.value && before.get(control) !== control.value) {
+        state.filled.add(control);
+        state.challenges.add(control);
+      }
+    }
+    if (!nativePaste) return {ok: true};
+    if (!el.isConnected || !editable(el)) return fail('page changed; look again');
   }
   const proto = el.localName === 'input' ? HTMLInputElement.prototype : HTMLTextAreaElement.prototype;
   Object.getOwnPropertyDescriptor(proto, 'value').set.call(el, value);
