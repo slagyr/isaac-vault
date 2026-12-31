@@ -115,3 +115,55 @@ test('off-list script requests never leave the browser and off-list navigation c
   assert.equal(result.error, 'not the approved site');
   assert.equal(result.closed, true);
 });
+
+const QUOTED = 'Quince"\\Rind';
+const escapeJson = text => JSON.stringify(text).slice(1, -1);
+
+test('look blanks JSON representations and styled uppercase text', async t => {
+  const ask = await signIn(t, site({password: QUOTED, escapedMirrors: true}));
+  assert.equal((await fill(ask, 'Password', 'password', QUOTED)).ok, true);
+  const {page: {text, headings}} = await ask('look');
+  const marker = '(filled by the vault)';
+  assert.deepEqual(headings, [marker]);
+  assert.equal(text.split(marker).length - 1, 3);
+});
+
+for (const [representation, transform] of Object.entries({
+  'JSON-escaped': escapeJson,
+  'twice JSON-escaped': text => escapeJson(escapeJson(text)),
+  uppercase: text => text.toUpperCase(),
+})) {
+  test(`finish rejects a ${representation} password in saved state`, async t => {
+    const ask = await signIn(t, site({password: QUOTED, store: `saved: ${transform(QUOTED)}`}));
+    await fill(ask, 'Username', 'username', USER);
+    await fill(ask, 'Password', 'password', QUOTED);
+    await ask('click', 'Sign in');
+    assert.equal((await ask('finish')).error, 'session contains a vault value');
+  });
+}
+
+test('ordinary code links, buttons and fields do not keep a signed-in browser open', async t => {
+  const ask = await signIn(t, site({ordinary: true}));
+  await passwordLogin(ask);
+  assert.equal((await ask('finish')).address, `${PIN}/entries`);
+});
+
+test('a remembered account stays blank in look but can be handed over', async t => {
+  const ask = await signIn(t, site({store: JSON.stringify({email: USER})}));
+  await passwordLogin(ask);
+  assert.equal((await ask('look')).page.text, '(filled by the vault)');
+  const {session} = await ask('finish');
+  assert.equal(JSON.parse(session.origins[0].localStorage[0].value).email, USER);
+});
+
+for (const [stored, allowed] of [[`invoice-9${CODE}4`, true], [`challenge ${CODE} saved`, false]]) {
+  test(allowed ? 'an invoice number containing the code can be handed over' : 'a whole code token prevents handover', async t => {
+    const ask = await signIn(t, site({'one-time-code': CODE, store: stored}));
+    await passwordLogin(ask);
+    await fill(ask, 'Code', 'one-time-code', CODE);
+    await ask('click', 'Verify');
+    const result = await ask('finish');
+    if (allowed) assert.equal(result.address, `${PIN}/entries`);
+    else assert.equal(result.error, 'session contains a vault value');
+  });
+}

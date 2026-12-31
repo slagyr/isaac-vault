@@ -19,6 +19,7 @@ function flatten(tree) { return [tree.frame, ...(tree.childFrames || []).flatMap
 export async function login(page, context, pin, origins, stop) {
   const cdp = await context.newCDPSession(page);
   const secrets = redactor();
+  const exportGuard = redactor();
   const shown = new Map();
   let prepared;
   let passwords = 0;
@@ -152,6 +153,7 @@ export async function login(page, context, pin, origins, stop) {
     const {frameId, token, id, field, audit} = intent;
     if (typeof value !== 'string' || !value.length || value.length > 4096) return fail('vault field unavailable', audit);
     secrets.add(value);
+    if (field !== 'username') exportGuard.add(value, {token: field === 'one-time-code'});
     if (field === 'password') passwords++;
     // Audit labels from before the fill are scrubbed again with the newly read value.
     const result = await inFrame(frameId, {op: 'fill', token, id, field, value});
@@ -172,7 +174,7 @@ export async function login(page, context, pin, origins, stop) {
     };
     if (navigation !== before || page.url() !== address) return fail(offsite ? OFFSITE : CHANGED);
     if (!session.cookies.length && !session.origins.length) return fail('not signed in');
-    if (secrets.contains(session) || secrets.contains(address)) return fail('session contains a vault value', {closed: true});
+    if (exportGuard.contains(session) || exportGuard.contains(address)) return fail('session contains a vault value', {closed: true});
     return {session, address};
   }
 

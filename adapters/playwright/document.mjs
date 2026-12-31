@@ -36,19 +36,24 @@ export function documentCommand({op, pin, token, id, field, value}) {
     return bounded(normalize(cited.trim() || el.getAttribute('aria-label') || labels.trim() ||
       (isButton(el) ? el.innerText || el.value || el.getAttribute('alt') : el.placeholder) || ''), 256);
   };
-  const isCode = el => el.autocomplete === 'one-time-code' ||
-    /\b(code|otp|totp|2fa|mfa|verification pin)\b/i.test([el.name, el.id, label(el)].join(' ').replaceAll(/[_-]/g, ' '));
-  const editable = el => el.matches('textarea, input:is([type=text], [type=password], [type=email], [type=tel], [type=search], [type=url], [type=number], :not([type]))') &&
-    !el.matches(':disabled, [readonly]');
+  const editable = el => el.matches('textarea, input') &&
+    (el.localName === 'textarea' || ['text', 'password', 'email', 'tel', 'search', 'url', 'number'].includes(el.type)) &&
+    !el.matches(':disabled, [readonly], [role=button]');
+  const isCode = el => el.autocomplete.toLowerCase().trim().split(/\s+/).at(-1) === 'one-time-code' ||
+    [el.name, label(el)].some(text => {
+      const words = text.replace(/([a-z])([A-Z])/g, '$1 $2').replace(/[_-]/g, ' ');
+      return /\b(?:otp\d*|totp\d*|2fa|mfa|(?:one\s*time|sign\s*in|login|verification|security|authentication|authenticator|confirmation|access)\s+(?:code|pin)\d*)\b/i.test(words);
+    });
 
   if (op === 'scan' || op === 'look' || op === 'challenge') {
     const elements = controls();
-    if (op === 'challenge') return {challenge: elements.some(el => el.type === 'password' || state.challenges.has(el) || isCode(el))};
+    if (op === 'challenge') return {challenge: elements.some(el =>
+      editable(el) && (el.type === 'password' || state.challenges.has(el) || isCode(el)))};
     const fields = elements.slice(0, 60).map(el => {
       if (!state.keys.has(el)) state.keys.set(el, ++state.next);
       const kind = isButton(el) ? 'button' : el.type || el.localName;
       const descriptor = {id: state.keys.get(el), label: label(el), kind};
-      if (op === 'look') descriptor.value = state.filled.has(el) || (state.codeFilled && isCode(el) && el.value)
+      if (op === 'look') descriptor.value = state.filled.has(el) || (state.codeFilled && editable(el) && isCode(el) && el.value)
         ? '(filled by the vault)' :
         (kind === 'button' || kind === 'password' ? '' : bounded(el.value || '', 1024));
       return descriptor;

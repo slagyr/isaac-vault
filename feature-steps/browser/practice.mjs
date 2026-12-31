@@ -30,6 +30,16 @@ const mirrors = `<h1></h1><p></p><script>document.querySelector('#password').add
   document.querySelector('p').textContent = p.replace('&', '&amp;');
   localStorage.setItem('mirrored', btoa(p));
 });</script>`;
+const escapedMirrors = `<h1></h1><script>document.querySelector('#password').addEventListener('input', event => {
+  const value = event.target.value;
+  const escape = s => JSON.stringify(s).slice(1, -1);
+  const upper = document.querySelector('h1');
+  upper.style.textTransform = 'uppercase';
+  upper.textContent = value;
+  for (const [i, text] of [escape(value), escape(escape(value))].entries()) {
+    const p = document.createElement('p'); p.textContent = text; document.body.append(p);
+  }
+});</script>`;
 const cookie = 'voyage=welcome-aboard; Secure; HttpOnly; SameSite=Lax; Path=/';
 const headers = {'content-type': 'text/html'};
 
@@ -76,7 +86,7 @@ async function fixtures(sites, signIns, route) {
           heading.textContent = 'Cross-site request sent';
         } catch { heading.textContent = 'Cross-site request blocked'; }
       });</script>` : '';
-    return html(site?.script ? scriptForm : plain + (site?.mirror ? mirrors : '') + external,
+    return html(site?.script ? scriptForm : plain + (site?.mirror ? mirrors : '') + (site?.escapedMirrors ? escapedMirrors : '') + external,
       site?.guest ? {'set-cookie': 'visitor=anonymous; Secure; Path=/'} : {});
   }
   if (pathname === '/embedded') return html(plain);
@@ -85,7 +95,10 @@ async function fixtures(sites, signIns, route) {
     const extra = site['extra-cookie'] ? `<iframe src="${site['extra-cookie']}/extra-cookie"></iframe>
       <script>localStorage.setItem("fixture", "captains-log")</script>` : '';
     const large = site.large ? '<script>localStorage.setItem("workspace", "w".repeat(80000))</script>' : '';
-    return html(signedIn(site) + extra + large);
+    const ordinary = site.ordinary ? `<a href="/entries">Invite code</a><button>Promo code</button>` +
+      input('postal-code', 'Postal code') + input('country-code', 'Country code') : '';
+    const store = site.store !== undefined ? `<script>localStorage.setItem('profile', ${JSON.stringify(site.store)})</script>` : '';
+    return html(signedIn(site) + extra + large + ordinary + store);
   }
   return route.abort();
 }
