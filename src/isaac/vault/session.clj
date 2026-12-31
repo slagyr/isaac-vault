@@ -1,6 +1,8 @@
 (ns isaac.vault.session
-  (:require [isaac.vault.json :as json])
+  (:require [isaac.vault.json :as json]
+            [isaac.vault.onepassword :as onepassword])
   (:import (java.io Closeable)
+           (java.time Instant)
            (java.util.concurrent ScheduledThreadPoolExecutor TimeUnit)))
 
 (def LIFETIME_MS 300000)
@@ -12,10 +14,17 @@
   (when-let [close! (:close! executor)]
     (try (close! context) (catch Exception _ nil))))
 
+(defn- end-guided! [entry state]
+  (when-let [guided-state (get-in entry [:request :guided-state])]
+    (reset! guided-state state)))
+
 (defrecord Sessions [entries gate timer executor]
   Closeable
   (close [_]
-    (let [[previous _] (locking gate (reset-vals! entries nil))]
+    (let [previous (locking gate
+                     (let [[previous _] (reset-vals! entries nil)]
+                       (doseq [entry (vals previous)] (end-guided! entry :closed))
+                       previous))]
       (.shutdownNow ^ScheduledThreadPoolExecutor timer)
       (doseq [{:keys [context]} (vals previous)] (close-context! executor context)))))
 
@@ -24,22 +33,25 @@
               (doto (ScheduledThreadPoolExecutor. 1 (.factory (Thread/ofVirtual)))
                 (.setRemoveOnCancelPolicy true)) executor))
 
-(defn- take! [{:keys [entries gate]} id guided?]
+(defn- take! [{:keys [entries gate]} id guided? state]
   (locking gate
     (when-let [{:keys [timer] :as entry} (get @entries id)]
       (when (or (nil? guided?) (= guided? (:guided? entry)))
+        (end-guided! entry state)
         (swap! entries dissoc id)
         (.cancel ^java.util.concurrent.Future timer false)
         entry))))
 
-(defn drop! [{:keys [executor] :as sessions} id]
-  (when-let [entry (take! sessions id nil)] (close-context! executor (:context entry))))
+(defn drop! [{:keys [executor] :as sessions} id state]
+  (when-let [entry (take! sessions id nil state)]
+    (close-context! executor (:context entry))
+    true))
 
 (defn put! [{:keys [entries gate timer] :as sessions} id context request expires now guided?]
   (locking gate
     (when (or (nil? @entries) (contains? @entries id) (not (id? id)) (<= expires now))
       (throw (ex-info "session unavailable" {})))
-    (let [alarm (.schedule ^ScheduledThreadPoolExecutor timer ^Runnable #(drop! sessions id)
+    (let [alarm (.schedule ^ScheduledThreadPoolExecutor timer ^Runnable #(drop! sessions id :expired)
                            (- expires now) TimeUnit/MILLISECONDS)]
       (swap! entries assoc id {:context context :request request :expires expires :timer alarm
                                :guided? guided? :operation-lock (Object.) :looked? (volatile! false)}))))
@@ -48,7 +60,7 @@
   (and (map? state) (= #{"cookies" "origins"} (set (keys state))) (every? vector? (vals state))))
 
 (defn collect! [{:keys [executor] :as sessions} id now audit!]
-  (if-let [{:keys [context request expires]} (take! sessions id false)]
+  (if-let [{:keys [context request expires]} (take! sessions id false nil)]
     (try
       (if (<= expires now) UNKNOWN
           (let [state ((:session! executor) context)
@@ -74,24 +86,32 @@
       :else (dissoc reply "address"))))
 
 (defn guide! [{:keys [entries executor] :as sessions} id {:keys [op] :as command} clock vault audit!]
-  (if-let [{:keys [context request expires operation-lock looked?]} (get @entries id)]
+  (if-let [{:keys [context request expires operation-lock looked? guided?]} (get @entries id)]
     (locking operation-lock
-      (cond
-        (not (and (= operation-lock (get-in @entries [id :operation-lock])) (get-in @entries [id :guided?]))) UNKNOWN
-        (<= expires (clock)) (do (drop! sessions id) UNKNOWN)
-        :else
-        (try
-          (let [read! (fn [field]
-                        (when (< (clock) expires)
-                          (get (vault (get-in request [:policy :ref]) #{field}) field)))
-                raw ((:guide! executor) context command read!)
-                reply (guided-reply op raw)]
-            (when (or (not= op "look") (not @looked?))
-              (audit! request op (get raw "label"))
-              (when (= op "look") (vreset! looked? true)))
-            (when (or (get raw "session") (get raw "closed")) (drop! sessions id))
-            (if (<= expires (clock)) (do (drop! sessions id) UNKNOWN) reply))
-          (catch Exception _
-            (drop! sessions id)
-            UNKNOWN))))
+      (let [remaining #(- expires (.toEpochMilli ^Instant (clock)))
+            active? #(and guided? (= operation-lock (get-in @entries [id :operation-lock])))
+            read-options {:id (:id request) :clock clock :remaining #(if (active?) (remaining) 0)}]
+        (cond
+          (not (active?)) UNKNOWN
+          (not (pos? (remaining))) (do (drop! sessions id :expired) UNKNOWN)
+          :else
+          (try
+            (let [read! (fn [field] (get (onepassword/read! vault (get-in request [:policy :ref]) #{field} read-options) field))
+                  raw ((:guide! executor) context command read!)
+                  reply (guided-reply op raw)]
+              (if-not (and (pos? (remaining)) (active?))
+                (do (drop! sessions id :expired) UNKNOWN)
+                (do
+                  (when (or (not= op "look") (not @looked?))
+                    (audit! request op (get raw "label"))
+                    (when (= op "look") (vreset! looked? true)))
+                  (cond
+                    (not (pos? (remaining))) (do (drop! sessions id :expired) UNKNOWN)
+                    (not (active?)) UNKNOWN
+                    (get reply "session") (if (drop! sessions id :finished) reply UNKNOWN)
+                    (or (get raw "closed") (get raw "session")) (do (drop! sessions id :closed) reply)
+                    :else reply))))
+            (catch Exception _
+              (drop! sessions id (if (pos? (remaining)) :closed :expired))
+              UNKNOWN)))))
     UNKNOWN))

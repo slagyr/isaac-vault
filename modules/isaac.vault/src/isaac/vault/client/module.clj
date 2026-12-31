@@ -131,6 +131,7 @@
 (def SAFE_ERRORS #{"unknown session" "not signed in" "not the approved site" "not a password field"
                    "ambiguous target" "target not found" "look again for numbers" "field unavailable"
                    "unsafe form destination" "password fill limit reached" "vault field unavailable"
+                   "the vault could not read that value; try again"
                    "sign-in response too large" "session contains a vault value" "page changed; look again"
                    "invalid request" "sign-in unavailable"})
 

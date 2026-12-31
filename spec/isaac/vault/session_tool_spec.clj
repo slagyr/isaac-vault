@@ -34,6 +34,12 @@
         (should= {"ok" true "blocked" ["https://assets.example:8443"] "blockedDestinationRedacted" true}
                  (json/parse-string (click! {"id" "s-1" "op" "click" "on" "Continue"}))))))
 
+  (it "passes the fixed vault-read answer through to the agent"
+    (let [reply {"error" "the vault could not read that value; try again"}]
+      (with-redefs [sut/socket-call! (constantly reply)]
+        (let [fill! (:handler (sut/session-tool {}))]
+          (should= (json/generate-string reply) (fill! {"id" "s-1" "op" "fill" "on" 1 "with" "password"}))))))
+
   (it "does not forward an unrecognized reply or exception text"
     (let [collect! (:handler (sut/session-tool {}))]
       (with-redefs [sut/socket-call! (constantly {"error" "ship-session-marker"})]

@@ -71,6 +71,38 @@
     (should= [{:origin PIN}] @@closed)
     (should= {:error "unknown session"} (operate! @service "look")))
 
+  (it "reports a finished sign-in without its handle through the status tool"
+    (broker/approve-terminal! @service "req-1" (constantly true))
+    (reset! @answer {"session" STATE "address" ADDRESS})
+    (operate! @service "finish")
+    (with-redefs [client/socket-call! (fn [_ request]
+                                      (-> (api/agent @service (json/write-json request)) json/write-json json/read-json))]
+      (let [status! (:handler (client/status-tool {}))]
+        (should= {"status" "approved" "result" "sign-in finished"}
+                 (json/read-json (status! {"id" "req-1"}))))))
+
+  (it "reports expiry without requiring the agent to use the handle again"
+    (broker/approve-terminal! @service "req-1" (constantly true))
+    (swap! @clock #(.plusSeconds % 300))
+    (should= {:status "approved" :result "sign-in expired"} (broker/status @service "req-1")))
+
+  (it "does not hand over a sign-in that expires while the handover audit is written"
+    (broker/approve-terminal! @service "req-1" (constantly true))
+    (reset! @answer {"session" STATE "address" ADDRESS})
+    (let [audit! store/audit!]
+      (with-redefs [store/audit! (fn [tx entry]
+                                  (swap! @clock #(.plusSeconds % 300))
+                                  (audit! tx entry))]
+        (let [reply (operate! @service "finish")]
+          (should= [{:error "unknown session"} {:status "approved" :result "sign-in expired"}]
+                   [reply (broker/status @service "req-1")])))))
+
+  (it "reports a closed sign-in without its handle"
+    (broker/approve-terminal! @service "req-1" (constantly true))
+    (reset! @answer {"error" "not the approved site" "closed" true})
+    (operate! @service "look")
+    (should= {:status "approved" :result "sign-in closed"} (broker/status @service "req-1")))
+
   (it "forwards blocked egress notices on ordinary replies and session handover"
     (broker/approve-terminal! @service "req-1" (constantly true))
     (let [notice {"blocked" ["https://assets.example:8443"] "blockedDestinationRedacted" true}]
