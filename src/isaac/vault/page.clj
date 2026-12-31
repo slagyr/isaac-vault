@@ -30,9 +30,9 @@
 
 (defn- approval-page [broker path]
   (when-let [[_ id] (re-matches #"/approval/(req-[1-9][0-9]{0,18})" path)]
-    (when-let [{:keys [summary expires]} (broker/pending-request broker id)]
-      (let [values {"id" id "summary" summary "expires" expires}]
-        (html (str/replace (resource "approval.html") #"\{\{(id|summary|expires)\}\}"
+    (when-let [{:keys [summary expires passkey-duration]} (broker/pending-request broker id)]
+      (let [values {"id" id "summary" summary "expires" expires "passkey-duration" passkey-duration}]
+        (html (str/replace (resource "approval.html") #"\{\{(id|summary|expires|passkey-duration)\}\}"
                            (fn [[_ key]] (html-escape (get values key)))))))))
 
 (defn response [broker origin method path hosts origins]

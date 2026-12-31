@@ -163,15 +163,17 @@ those at the site as well.
 
 * On a phone connected to the tailnet, open `/` at the exact configured HTTPS
   approval origin. It lists only waiting requests, with broker-written summaries
-  linking to `/approval/REQ-ID`. Confirm the action and parameters, then tap
-  **Approve with passkey** or **Deny**. Denying needs no passkey and never runs
-  the action. Only the broker's own content may be served there.
+  linking to `/approval/REQ-ID`. Confirm the action, parameters and how long
+  the passkey approval will last, then tap **Approve with passkey** or **Deny**.
+  Denying needs no passkey and never runs the action. Only the broker's own
+  content may be served there.
   Keep TLS termination on the dedicated Tailscale Serve port, preserve the
   original `Host` including the port, and never route this backend from Funnel.
 * At a trusted local or SSH terminal on the broker host, run
   `isaac-vault approve REQ-ID` as the configured operator (or root). Check the
-  broker summary at the masked prompt before typing the passphrase. Never put
-  the passphrase in a command, environment variable, pipe, or chat. A terminal
+  broker summary and duration at the masked prompt before typing the passphrase.
+  The prompt distinguishes the passkey policy from the one-time terminal approval.
+  Never put the passphrase in a command, environment variable, pipe, or chat. A terminal
   alone is not proof of human presence; keep both the operator's account and the
   passphrase out of the agent's reach. This approves only that request, even for
   lease or standing policies; reusable grants require a verifiable passkey
@@ -181,6 +183,27 @@ those at the site as well.
   lock terminal approval for 15 minutes. Strikes and the lock survive a broker
   restart. A correct terminal passphrase or the end of the lock resets the
   count; passkey approval still works throughout.
+
+### Reusable approvals and ending them early
+
+A passkey-approved login lease lasts the site's configured duration from the
+moment of approval, including broker downtime. A standing approval has no
+scheduled end; a per-use approval covers only that request. While a reusable
+approval is valid, **any process running as the agent user can sign in to that
+site without asking again**.
+
+To stop new sign-ins under that approval, a trusted operator can remove that
+site's login entry from the broker's private `config.edn` (under the `broker/`
+directory of the installation) or switch it to `:per-use` and remove
+`:lease-seconds`, then restart the vault broker to load the change. With the
+macOS installer, run `sudo launchctl kickstart -k system/isaac-vault` from a
+trusted operator terminal. A different lease length, exact origin (`:pin`) or
+vault alias (`:ref`) also requires fresh approval. A policy edit does not
+delete stored grants: do not restore the old policy while an old approval
+could still be valid. To invalidate every grant signed by a particular passkey,
+including on other sites, revoke the key from a root terminal with
+`sudo isaac-vault revoke-key ID`. Neither option recalls sessions already
+handed off; end those at the destination site.
 
 ### Isaac client module
 
@@ -238,7 +261,7 @@ executor code and SDK installation inaccessible for writes by the agent.
 | `:db-path` | SQLite file in a broker-owned mode-0700 directory. |
 | `:mac-key-file`, `:token-file` | Paths to the persistent unpadded base64url-encoded 32-byte MAC key and the read-only service account token. |
 | `:credentials` | Vector of preregistered `{:id … :label … :user-handle … :cose …}` maps. Byte values are unpadded base64url. |
-| `:policy` | Map keyed by `[action site]` strings. Each value has `:tier`, `:pin` (exact HTTPS origin), and `:ref` (vault alias). `:lease` additionally requires `:lease-seconds`; checkout accepts only `:per-use`. |
+| `:policy` | Map keyed by `[action site]` strings. Each value has `:tier`, `:pin` (exact HTTPS origin), and `:ref` (vault alias). `:lease` additionally requires `:lease-seconds` from 1 to 2,592,000 seconds (30 days), inclusive. There is no default duration. Checkout accepts only `:per-use`. |
 | `:onepassword` | Map with absolute `:node-path`, `:script-path` (SDK sidecar) and `:references` (each alias maps field keywords to `op://` references). |
 | `:browser` | Playwright configuration below. Mutually exclusive with `:executor-factory`. |
 | `:executor-factory` | Alternative trusted, zero-argument Clojure factory symbol returning the executor's `:navigate!`, `:perform!` (traditional executor) or `:guide!` (guided sign-in), and optional `:close!` functions. |

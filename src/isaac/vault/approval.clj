@@ -1,5 +1,6 @@
 (ns isaac.vault.approval
-  (:require [isaac.vault.integrity :as integrity]
+  (:require [clojure.string :as str]
+            [isaac.vault.integrity :as integrity]
             [isaac.vault.json :as json])
   (:import (com.yubico.webauthn AssertionRequest AssertionResult CredentialRepository FinishAssertionOptions
                                  RegisteredCredential RelyingParty)
@@ -7,6 +8,7 @@
                                       PublicKeyCredentialDescriptor PublicKeyCredentialRequestOptions
                                       RelyingPartyIdentity UserVerificationRequirement)
            (java.net URI)
+           (java.time Duration)
            (java.util Optional Set)))
 
 (defn https-origin? [origin]
@@ -20,6 +22,19 @@
 (defn challenge [{:keys [id action params nonce expires origin policy]}]
   (integrity/hash-edn ["isaac-vault/approval/v1" id action (into (sorted-map) params) nonce expires origin
                        (mapv #(get policy %) [:tier :lease-seconds :ref :pin])]))
+
+(defn- duration-text [seconds]
+  (let [duration (Duration/ofSeconds seconds)
+        parts [[(.toDays duration) "day"] [(.toHoursPart duration) "hour"]
+               [(.toMinutesPart duration) "minute"] [(.toSecondsPart duration) "second"]]]
+    (str/join ", " (for [[n unit] parts :when (pos? n)]
+                     (str n " " unit (when (> n 1) "s"))))))
+
+(defn passkey-duration [{:keys [tier lease-seconds]}]
+  (case tier
+    :per-use "Passkey approval is for this request only."
+    :standing "Passkey approval lasts until revoked."
+    :lease (str "Passkey approval lasts " (duration-text lease-seconds) ".")))
 
 (defn- bytes-url [s] (ByteArray/fromBase64Url s))
 
