@@ -20,7 +20,7 @@
                          :credentials [] :mac-key (byte-array 32)
                          :enrollment {:code-hash (integrity/hash-edn code) :expires Long/MAX_VALUE}
                          :policy {["login" "orchard"] {:tier :per-use :ref "fruit" :pin "https://orchard.example"}}
-                         :vault (constantly {})
+                         :vault (constantly {:username "bibelot"})
                          :executor {:navigate! (fn [pin _] {:origin pin}) :perform! (constantly true)}})]
       (let [broker (:broker vault)
             ids (mapv (fn [_] (:id (broker/request! broker "login" {:site "orchard"}))) (range 5))]
