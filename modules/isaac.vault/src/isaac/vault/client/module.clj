@@ -1,5 +1,6 @@
 (ns isaac.vault.client.module
   (:require [cheshire.core :as json]
+            [clojure.string :as str]
             [isaac.agent.approval.source :as approval]
             [isaac.foundation.cli.api :as cli]
             [isaac.foundation.config.api :as config]
@@ -96,14 +97,25 @@
    :handler (fn [{:strs [id]}]
               (if (request-id? id) (tool-call socket-path {:op "status" :id id}) "Invalid Vault request ID"))})
 
+(defn- empty-arg? [value]
+  (or (nil? value) (and (string? value) (str/blank? value))))
+
+(defn- missing-arg [args required]
+  (some #(when (empty-arg? (get args %)) %) required))
+
 (defn- request-message [{:strs [action site max] :as args}]
-  (when (and (string? site) (re-matches #"[a-z0-9][a-z0-9-]{0,63}" site))
-    (case action
-      "login" (when (= #{"action" "site"} (set (keys args)))
-                {:op "request" :action action :params {:site site}})
-      "checkout" (when (and (= #{"action" "site" "max"} (set (keys args))) (pos-int? max))
-                   {:op "request" :action action :params {:site site :max max}})
-      nil)))
+  (let [login?   (= "login" action)
+        required (cond-> ["action" "site"] (= "checkout" action) (conj "max"))
+        missing  (missing-arg args required)
+        args     (cond-> args (and login? (nil? max)) (dissoc "max"))]
+    (cond
+      missing {:error (str "Vault request requires " missing)}
+      (and login? (some? max)) {:error "Vault max belongs to checkout"}
+      (and (= (set required) (set (keys args))) (string? site) (re-matches #"[a-z0-9][a-z0-9-]{0,63}" site))
+      (case action
+        "login" {:op "request" :action action :params {:site site}}
+        "checkout" (when (pos-int? max) {:op "request" :action action :params {:site site :max max}})
+        nil))))
 
 (defn request-tool [{:keys [socket-path] :or {socket-path DEFAULT_SOCKET}}]
   {:description "Request a Vault login or checkout on a configured site. Checkout requires max in whole dollars."
@@ -115,7 +127,9 @@
               ;; Strip only Isaac's reserved metadata before checking the exact request shape.
               (let [args (dissoc args "session_key" "caller_crew" "turn_cwd" "request_id" "progress!" "crew" "state_dir"
                                      :session_key :caller_crew :turn_cwd :request_id :progress! :crew :state_dir)]
-                (if-let [message (request-message args)] (tool-call socket-path message) "Invalid Vault request")))})
+                (if-let [{:keys [error] :as message} (request-message args)]
+                  (or error (tool-call socket-path message))
+                  "Invalid Vault request")))})
 
 (defn- write-session! [state]
   (let [permissions (PosixFilePermissions/asFileAttribute (PosixFilePermissions/fromString "rw-------"))
@@ -136,10 +150,18 @@
                    "invalid request" "sign-in unavailable"})
 
 (defn- sign-in-message [{:strs [op id on with] :as args}]
-  (when-let [fields (get SIGN_IN_ARGS op)]
-    (when (and (string? id) (re-matches #"s-[A-Za-z0-9_-]{1,64}" id)
-               (= (into #{"id" "op"} fields) (set (keys args))))
-      (cond-> {:id id :op op} (fields "on") (assoc :on on) (fields "with") (assoc :with with)))))
+  (let [fields   (get SIGN_IN_ARGS op)
+        required (into ["id" "op"] (filter (or fields #{}) ["on" "with"]))
+        missing  (missing-arg args required)]
+    (cond
+      missing {:error (str "Vault sign-in requires " missing)}
+      fields (let [unused   (remove fields ["on" "with"])
+                   supplied (some #(when-not (empty-arg? (get args %)) %) unused)]
+               (cond
+                 supplied {:error (str "Vault sign-in does not use " supplied)}
+                 (and (string? id) (re-matches #"s-[A-Za-z0-9_-]{1,64}" id)
+                      (= (set required) (set (keys (apply dissoc args unused)))))
+                 (cond-> {:id id :op op} (fields "on") (assoc :on on) (fields "with") (assoc :with with)))))))
 
 (defn- blocked-origin? [value]
   (try (and (string? value) (https-origin! value))
@@ -183,7 +205,9 @@
    :handler (fn [args]
               (let [args (dissoc args "session_key" "caller_crew" "turn_cwd" "request_id" "progress!" "crew" "state_dir"
                                  :session_key :caller_crew :turn_cwd :request_id :progress! :crew :state_dir)]
-                (if-let [message (sign-in-message args)] (sign-in-call socket-path message) "Invalid Vault sign-in command")))})
+                (if-let [{:keys [error] :as message} (sign-in-message args)]
+                  (or error (sign-in-call socket-path message))
+                  "Invalid Vault sign-in command")))})
 
 (defn launch! [id]
   (let [builder (doto (ProcessBuilder. ^java.util.List [LAUNCHER "approve" id]) .inheritIO)]

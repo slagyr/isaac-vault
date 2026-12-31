@@ -41,6 +41,30 @@
                         "\"approve\":\"https://approve.example:8443/approval/req-19\"}")
                    (submit! {"action" "checkout" "site" "orchard" "max" 10}))))))
 
+  (it "sends a login with nil max to the broker without max"
+    (let [call! (fn [_ message]
+                  (should= {:op "request" :action "login" :params {:site "fixture"}} message)
+                  {"status" "approved"})]
+      (with-redefs [sut/socket-call! call!]
+        (let [submit! (:handler (sut/request-tool {}))]
+          (should= "{\"status\":\"approved\"}" (submit! {"action" "login" "site" "fixture" "max" nil}))))))
+
+  (it "says max belongs to checkout when login carries a non-nil max"
+    (with-redefs [sut/socket-call! (fn [& _] (throw (AssertionError. "unexpected broker call")))]
+      (let [submit! (:handler (sut/request-tool {}))
+            login {"action" "login" "site" "fixture"}]
+        (should= ["Vault max belongs to checkout" "Vault max belongs to checkout"]
+                 (mapv #(submit! (assoc login "max" %)) [25 ""])))))
+
+  (it "names required request arguments that are missing, nil, or blank"
+    (with-redefs [sut/socket-call! (fn [& _] (throw (AssertionError. "unexpected broker call")))]
+      (let [submit! (:handler (sut/request-tool {}))]
+        (doseq [[field args] [["action" {"site" "fixture"}]
+                              ["site" {"action" "login"}]
+                              ["max" {"action" "checkout" "site" "fixture"}]]]
+          (should= (repeat 3 (str "Vault request requires " field))
+                   (mapv submit! [args (assoc args field nil) (assoc args field " \n")]))))))
+
   (it "adds no link to an already approved request"
     (with-redefs [sut/socket-call! (constantly {"id" "req-19" "status" "approved"})
                   config/resolved-slice (constantly "https://approve.example:8443")]
