@@ -13,6 +13,7 @@
            (java.time Instant)))
 
 (def REQUEST_LIFETIME_MS 300000)
+(def MAX_LEASE_SECONDS (* 30 24 60 60))
 (def TERMINAL_STRIKE_LIMIT 5)
 (def TERMINAL_LOCK_MS (* 15 60 1000))
 (def RATE_WINDOW_MS 60000)
@@ -32,7 +33,7 @@
        (case tier
          :standing (and (= action "login") (nil? lease-seconds))
          :per-use (nil? lease-seconds)
-         :lease (and (= action "login") (int? lease-seconds) (<= 1 lease-seconds 86400))
+         :lease (and (= action "login") (int? lease-seconds) (<= 1 lease-seconds MAX_LEASE_SECONDS))
          false)))
 
 (defn open!
@@ -100,7 +101,8 @@
 
 (defn pending-request [broker id]
   (let [row (get @(:requests broker) id)]
-    (when (pending? (now-ms broker) row) (pending-summary row))))
+    (when (pending? (now-ms broker) row)
+      (assoc (pending-summary row) :passkey-duration (approval/passkey-duration (:policy row))))))
 
 (defn challenge-options [broker id]
   (let [row (get @(:requests broker) id)]
@@ -243,7 +245,7 @@
   (cond
     (terminal-locked? (now-ms broker) (store/terminal-attempts conn)) {:status "locked"}
     :else (if-let [row (pending-request broker id)]
-            (select-keys row [:summary])
+            (select-keys row [:summary :passkey-duration])
             {:error "unknown request"})))
 
 (defn- authorize-terminal! [tx broker id row verify!]

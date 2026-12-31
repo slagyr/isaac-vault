@@ -181,7 +181,8 @@
 (describe "Waiting requests page"
   (it "serves the same headers as approval HTML, including on a navigation with no Origin"
     (with-redefs [broker/pending (constantly [])
-                  broker/pending-request (constantly {:summary "log in to orchard" :expires "2026-12-29T12:05:00Z"})]
+                  broker/pending-request (constantly {:summary "log in to orchard" :expires "2026-12-29T12:05:00Z"
+                                                      :passkey-duration "Passkey approval is for this request only."})]
       (let [headers {"Host" ["approval.example:8443"]}
             get! #(sut/client-response nil ORIGIN "GET" % headers (constantly nil))
             [status list-headers html] (get! "/")]
@@ -246,7 +247,8 @@
                                              (cond-> {:op op :id "req-1"} secret (assoc :passphrase secret)))))]
             (terminal/set-passphrase! (.resolveSibling socket "terminal-passphrase") "fixture phrase")
             (broker/request! broker "login" {:site "orchard"})
-            (should= {"summary" "log in to orchard"} (command "pending"))
+            (should= {"summary" "log in to orchard" "passkey-duration" "Passkey approval lasts 1 minute."}
+                     (command "pending"))
             (should= {"status" "refused"} (command "approve" "wrong phrase"))
             (should= {"status" "approved"} (command "approve" "fixture phrase"))
             (should= {"status" "refused"} (command "approve" "fixture phrase"))

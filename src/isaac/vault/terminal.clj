@@ -57,9 +57,10 @@
   (cond
     (not (request/id? id)) (result "invalid request id")
     (not (terminal?)) (result "approve needs a terminal")
-    :else (let [{:strs [summary status]} (pending! id)]
+    :else (let [{:strs [summary passkey-duration status]} (pending! id)]
             (if summary
-              (let [^chars secret (read-passphrase! (str summary " — approver passphrase: "))]
+              (let [^chars secret (read-passphrase! (str summary ". Terminal approval is for this request only. "
+                                                         passkey-duration " Approver passphrase: "))]
                 (try
                   (approval-result (when secret (approve! id (String. secret))))
                   (finally (when secret (Arrays/fill secret (char 0))))))
