@@ -140,17 +140,28 @@
                (= (into #{"id" "op"} fields) (set (keys args))))
       (cond-> {:id id :op op} (fields "on") (assoc :on on) (fields "with") (assoc :with with)))))
 
+(defn- blocked-origin? [value]
+  (try (and (string? value) (https-origin! value))
+       (catch Exception _ false)))
+
+(defn- egress-notices [{:strs [blocked blockedDestinationRedacted]}]
+  (let [origins (when (vector? blocked) (filterv blocked-origin? blocked))]
+    (cond-> {}
+      (seq origins) (assoc "blocked" origins)
+      (true? blockedDestinationRedacted) (assoc "blockedDestinationRedacted" true))))
+
 (defn- sign-in-call [socket-path {:keys [op] :as message}]
   (try
-    (let [{:strs [session address error] :as reply} (socket-call! socket-path message)]
+    (let [{:strs [session address error] :as reply} (socket-call! socket-path message)
+          notices (egress-notices reply)]
       (cond
         (and (= "finish" op) (string? address) (= #{"cookies" "origins"} (set (keys session)))
              (every? vector? (vals session)))
-        (json/generate-string {:status "session collected" :address address :path (write-session! session)})
+        (json/generate-string (merge {:status "session collected" :address address :path (write-session! session)} notices))
 
-        (SAFE_ERRORS error) (json/generate-string (select-keys reply ["error" "choices"]))
-        (and (= "look" op) (map? (get reply "page"))) (json/generate-string (select-keys reply ["page"]))
-        (and (#{"click" "type" "fill"} op) (true? (get reply "ok"))) (json/generate-string {:ok true})
+        (SAFE_ERRORS error) (json/generate-string (merge (select-keys reply ["error" "choices"]) notices))
+        (and (= "look" op) (map? (get reply "page"))) (json/generate-string (merge (select-keys reply ["page"]) notices))
+        (and (#{"click" "type" "fill"} op) (true? (get reply "ok"))) (json/generate-string (merge {:ok true} notices))
         :else "Vault sign-in unavailable"))
     (catch Exception _ "Vault sign-in unavailable")))
 
@@ -159,7 +170,9 @@
                      "Use look to read the address, text and numbered controls. Use click with on, or type ordinary text "
                      "with on and with. Use fill with on and with=username, password or one-time-code; the vault reads "
                      "and types it without showing it to you. Target a visible label or a number from the latest look. "
-                     "Look again after each page change. When signed in, call finish and load the returned private file "
+                     "Look again after each page change. A blocked reply lists HTTPS origins stopped for carrying a vault value; "
+                     "tell your person and let them decide whether to list the destination. "
+                     "When signed in, call finish and load the returned private file "
                      "as Playwright storageState in a new browser, then open the returned address. Do not read or share "
                      "the file; delete it once loaded. The sign-in expires five minutes after approval.")
    :parameters {:type "object" :required ["id" "op"] :additionalProperties false

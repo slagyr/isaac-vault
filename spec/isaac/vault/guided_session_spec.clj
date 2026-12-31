@@ -71,6 +71,14 @@
     (should= [{:origin PIN}] @@closed)
     (should= {:error "unknown session"} (operate! @service "look")))
 
+  (it "forwards blocked egress notices on ordinary replies and session handover"
+    (broker/approve-terminal! @service "req-1" (constantly true))
+    (let [notice {"blocked" ["https://assets.example:8443"] "blockedDestinationRedacted" true}]
+      (reset! @answer (merge {"ok" true "label" "Continue"} notice))
+      (should= (merge {"ok" true} notice) (operate! @service "click" {:on "Continue"}))
+      (reset! @answer (merge {"session" STATE "address" ADDRESS} notice))
+      (should= (merge {"session" STATE "address" ADDRESS} notice) (operate! @service "finish"))))
+
   (it "rejects unknown operations, unexpected arguments and invalid field references"
     (broker/approve-terminal! @service "req-1" (constantly true))
     (doseq [[op args] [["script" {}] ["look" {:on "Username"}] ["click" {:on 0}]

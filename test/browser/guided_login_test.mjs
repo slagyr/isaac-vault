@@ -167,3 +167,12 @@ for (const [stored, allowed] of [[`invoice-9${CODE}4`, true], [`challenge ${CODE
     else assert.equal(result.error, 'session contains a vault value');
   });
 }
+
+
+test('an unlisted HTTPS script can build the sign-in form', async t => {
+  const ask = await signIn(t, site({formScript: EXTRA}));
+  const {page} = await ask('look');
+  assert.ok(page.fields.some(field => field.label === 'Password'));
+  await passwordLogin(ask);
+  assert.equal((await ask('finish')).address, `${PIN}/entries`);
+});

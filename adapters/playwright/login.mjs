@@ -16,7 +16,7 @@ const CHANGED = 'page changed; look again';
 
 function flatten(tree) { return [tree.frame, ...(tree.childFrames || []).flatMap(flatten)]; }
 
-export async function login(page, context, pin, origins, stop) {
+export async function login(page, context, pin, origins, stop, policy) {
   const cdp = await context.newCDPSession(page);
   const secrets = redactor();
   const exportGuard = redactor();
@@ -33,8 +33,7 @@ export async function login(page, context, pin, origins, stop) {
     requests.add(request);
     touch();
     if (request.isNavigationRequest() && !origins.includes(urlOrigin(request.url()))) {
-      // For redirects Playwright only routes the initial request. The CONNECT
-      // guard still denies egress and this listener terminates the sign-in.
+      // A redirect can arrive without going through Playwright routing.
       try { if (request.frame() === page.mainFrame()) closeOffsite(); } catch { /* frame not available */ }
     }
   });
@@ -153,6 +152,7 @@ export async function login(page, context, pin, origins, stop) {
     const {frameId, token, id, field, audit} = intent;
     if (typeof value !== 'string' || !value.length || value.length > 4096) return fail('vault field unavailable', audit);
     secrets.add(value);
+    policy.add(field, value);
     if (field !== 'username') exportGuard.add(value, {token: field === 'one-time-code'});
     if (field === 'password') passwords++;
     // Audit labels from before the fill are scrubbed again with the newly read value.

@@ -1,1 +1,1 @@
-{"name":"isaac-vault-browser-adapter","private":true,"dependencies":{"playwright":"1.66.1"}}
+{"name":"isaac-vault-browser-adapter","private":true,"dependencies":{"ipaddr.js":"2.5.0","playwright":"1.66.1","ws":"8.23.4"}}

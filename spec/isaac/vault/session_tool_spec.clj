@@ -26,6 +26,14 @@
             (should= STATE (json/parse-string (Files/readString path))))
           (finally (doseq [path paths] (Files/deleteIfExists path)))))))
 
+  (it "tells the agent only the blocked origin, never a request path or query"
+    (with-redefs [sut/socket-call! (constantly {"ok" true "blocked" ["https://assets.example:8443"
+                                                                  "https://assets.example/path?query=x"]
+                                               "blockedDestinationRedacted" true})]
+      (let [click! (:handler (sut/session-tool {}))]
+        (should= {"ok" true "blocked" ["https://assets.example:8443"] "blockedDestinationRedacted" true}
+                 (json/parse-string (click! {"id" "s-1" "op" "click" "on" "Continue"}))))))
+
   (it "does not forward an unrecognized reply or exception text"
     (let [collect! (:handler (sut/session-tool {}))]
       (with-redefs [sut/socket-call! (constantly {"error" "ship-session-marker"})]

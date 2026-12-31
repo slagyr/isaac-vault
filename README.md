@@ -17,7 +17,8 @@ bb ci
 ```
 
 The browser scenarios use real sandboxed headless Chromium with locally
-intercepted practice pages, a fake vault, and signed software passkeys. They
+intercepted practice pages and real loopback HTTPS fixtures, a fake vault,
+and signed software passkeys. They
 do not contact live sites or 1Password. `bb approval-browser` runs the real
 approval page and daemon over loopback HTTPS in Chromium and WebKit. WebKit
 is test-only; the installed release still contains only Chromium. Playwright
@@ -206,7 +207,8 @@ button or follow a link, `type` for ordinary text, and `fill` with `username`,
 `{"id":"s-…","op":"fill","on":"Password","with":"password"}`. `on` can be
 an unambiguous label or a number from the most recent `look`. Look again after
 a page change. No scripts, developer tools, screenshots or downloads are
-available through this tool.
+available through this tool. If the reply lists `blocked` origins, tell your
+person; only they should decide whether to trust an additional destination.
 
 When signed in, call `finish` and load the returned path as Playwright
 `storageState` in a new browser context, then open the returned address. If
@@ -243,9 +245,11 @@ executor code and SDK installation inaccessible for writes by the agent.
 ### Configure a browser login
 
 A site's `:policy` entry pins the exact HTTPS origin and selects a vault alias.
-The browser config is keyed by that entry's site label. Only a starting path is needed; optional `:origins` lists exact additional
-HTTPS origins the browser may contact. Credentials can only be filled on
-the primary `:pin`, not on those additional origins. For example:
+The browser config is keyed by that entry's site label. Only a starting path
+is needed. Optional `:origins` lists exact additional trusted HTTPS origins:
+the browser may navigate there and the proxy does not filter their request
+contents. Credentials can only be filled on the primary `:pin`, and native
+forms containing a fill cannot submit to a different origin. For example:
 
 ```clojure
 {:policy {["login" "logbook"] {:tier :lease :lease-seconds 900
@@ -265,17 +269,26 @@ from older configs. Keep `:one-time-code` in the **vault reference** if the site
 uses it. At each code fill, the broker asks 1Password for the current code
 (`?attribute=otp`), never the seed. Normal forms and script-submitted forms are
 supported; the vault checks the top page, field document and form destination
-before each fill. Keep trusted origins narrow: the browser refuses all
-unlisted network origins, not just requests visibly carrying a vault value.
+before each fill. Supporting resources can load from unlisted public HTTPS
+origins before and after a fill. The local HTTPS proxy inspects outgoing
+URLs, headers, bodies and WebSocket messages; after a password or code fill,
+it refuses an unlisted request carrying a recognized representation or one
+it cannot inspect. The proxy verifies upstream TLS independently and connects
+only to checked DNS answers. Private, loopback and link-local addresses are
+refused except on the exact primary origin when it initially resolves there.
+Leaving the listed origins in the top page still closes the browser. The site
+and the scripts it runs can read entered values; the proxy cannot reliably
+recognize a password or code that those scripts disguise or split.
 Destination passkeys, push approval, CAPTCHA, and checkout are not supported
 by this executor.
 
 `finish` uses a conservative heuristic, not site-specific proof: it waits for
-visible password and recognizable code controls to be gone and requires a
-secure host-only cookie or local storage for the pin. It refuses any export
-containing a recognized filled value. `look` blanks plain and common URL-,
-HTML- and base64-encoded values, including after toggling a password's type;
-this cannot reliably recognize an arbitrary transformation by a trusted site.
+visible editable password and recognizable sign-in code fields to be gone
+and requires a secure host-only cookie or local storage for the pin. It refuses
+an export containing a recognized password or whole code token, but permits a
+remembered username. `look` still blanks all vault-filled values, ignoring
+case and recognizing common URL, HTML, base64 and single/double JSON escapes.
+A filled field stays blanked even if its type changes.
 
 The browser worker runs as the broker user with Chromium sandboxing enabled,
 a new context and private home/temporary directory per login, and a cleared
@@ -299,6 +312,9 @@ using real credentials. See [the threat model](THREAT_MODEL.md) for residuals.
   local storage for the exact pinned origin are exported. An expired or already
   used handle returns `{"error":"unknown session"}`. Ordinary messages are
   limited to 64 KiB, and only a session handover reply can reach 1 MiB.
+  Replies can include a `blocked` array with HTTPS origins only, never paths
+  or queries. `blockedDestinationRedacted: true` means an origin was withheld
+  because it would itself expose a vault value.
 * **Client:** `GET /pending`, `GET /challenge/{id}` for WebAuthn get options,
   `POST /approve/{id}` with the browser's assertion JSON, and `POST /deny/{id}`.
   `GET /` and `GET /approval/{id}` serve the waiting list and a pending request

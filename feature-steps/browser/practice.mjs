@@ -50,6 +50,7 @@ async function fixtures(sites, signIns, route) {
   const html = (body, extra = {}, status = 200) => route.fulfill({body, status, headers: {...headers, ...extra}});
   const redirect = (target, extra) => html(`<script>location.replace(${JSON.stringify(target)});</script>`, extra);
   const hasCookie = async token => (await request.headerValue('cookie'))?.includes(token);
+  if (pathname === '/form.js') return route.fulfill({contentType: 'text/javascript', body: `document.body.innerHTML = ${JSON.stringify(plain)};`});
   if (pathname === '/extra-cookie') return html('', {'set-cookie': cookie});
   if (request.method() === 'POST') {
     const fields = new URLSearchParams(request.postData());
@@ -78,6 +79,7 @@ async function fixtures(sites, signIns, route) {
     if (site?.same) return html('<iframe src="/embedded"></iframe>');
     if (site?.['wrong-action']) return html(plain.replace('action="/sign-in"', `action="${site['wrong-action']}/sign-in"`));
     if (site?.pages) return html(form('/identify', username, 'Next'));
+    if (site?.formScript) return html(`<script defer src="${site.formScript}/form.js"></script>`);
     const external = site?.external ? `<h1>Waiting</h1><a href="${site.external}/extra-cookie">Leave site</a>
       <script>document.querySelector('#password').addEventListener('input', async event => {
         const heading = document.querySelector('h1');

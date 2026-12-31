@@ -62,11 +62,11 @@
     UNKNOWN))
 
 (defn- guided-reply [op {:strs [session address] :as reply}]
-  (let [reply (select-keys reply ["session" "address" "page" "choices" "ok" "error"])]
+  (let [reply (select-keys reply ["session" "address" "page" "choices" "ok" "error" "blocked" "blockedDestinationRedacted"])]
     (cond
       (and (= op "finish") (storage-state? session) (string? address)
-           (< (json/utf8-size (json/write-json {"session" session "address" address})) json/MAX_SESSION_BYTES))
-      {"session" session "address" address}
+           (< (json/utf8-size (json/write-json reply)) json/MAX_SESSION_BYTES))
+      (select-keys reply ["session" "address" "blocked" "blockedDestinationRedacted"])
 
       (or session (empty? reply) (>= (json/utf8-size (json/write-json reply)) json/MAX_BODY_BYTES))
       {"error" "sign-in response too large"}
