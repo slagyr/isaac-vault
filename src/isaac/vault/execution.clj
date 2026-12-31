@@ -28,9 +28,23 @@
                result (record-success! action (:site params) handle)]
            (perform! @context (assoc job :handle handle) secret)
            (when (and retain! session! (= "login" action))
-             (retain! handle @context result)
+             (retain! handle @context result false)
              (vreset! retained? true))
            result))
        (catch Exception _ FAILED)
        (finally
          (when (and @context (not @retained?)) (session/close-context! executor @context)))))))
+
+(defn open-sign-in! [executor issue-handle! {:keys [params pin] :as job} retain!]
+  (let [context (volatile! nil)
+        retained? (volatile! false)]
+    (try
+      (vreset! context ((:navigate! executor) pin job))
+      (let [handle (issue-handle!)
+            result {:status "approved" :result (str "sign-in open for " (:site params) " (session " handle ")")}]
+        (retain! handle @context result true)
+        (vreset! retained? true)
+        result)
+      (catch Exception _ FAILED)
+      (finally
+        (when (and @context (not @retained?)) (session/close-context! executor @context))))))

@@ -17,6 +17,20 @@
   (when (map? params)
     (into {} (map (fn [[k v]] [(get PARAMS k k) v])) params)))
 
+(def SIGN_IN_ARGS
+  {"look" #{} "click" #{"on"} "type" #{"on" "with"} "fill" #{"on" "with"} "finish" #{}})
+(def VAULT_FIELDS #{"username" "password" "one-time-code"})
+
+(defn- target? [x]
+  (or (and (string? x) (<= 1 (count x) 256)) (and (integer? x) (<= 1 x 1000))))
+
+(defn- sign-in-message [{:strs [op id on with] :as payload}]
+  (when-let [args (get SIGN_IN_ARGS op)]
+    (when (and (session/id? id) (= (into #{"op" "id"} args) (set (keys payload)))
+               (or (not (args "on")) (target? on))
+               (case op "fill" (VAULT_FIELDS with) "type" (and (string? with) (<= (count with) 4096)) true))
+      (cond-> {:op op} (args "on") (assoc :on on) (args "with") (assoc :with with)))))
+
 (defn agent [broker message]
   (try
     (let [{:strs [op id action params] :as payload} (parse message)]
@@ -27,7 +41,7 @@
                    (broker/status broker id) INVALID)
         "session" (if (and (= #{"op" "id"} (set (keys payload))) (session/id? id))
                     (broker/collect-session! broker id) INVALID)
-        INVALID))
+        (if-let [command (sign-in-message payload)] (broker/guide! broker id command) INVALID)))
     (catch Exception _ UNAVAILABLE)))
 
 (defn- client-result [status]

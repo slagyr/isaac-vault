@@ -11,6 +11,9 @@
     (.configure DeserializationFeature/FAIL_ON_TRAILING_TOKENS true)))
 
 (def MAX_BODY_BYTES 65536)
+(def MAX_SESSION_BYTES (* 1024 1024))
+
+(defn utf8-size [^String text] (alength (.getBytes text StandardCharsets/UTF_8)))
 
 (defn- ->clj [x]
   (cond
@@ -28,7 +31,9 @@
 
 (defn write-json [x] (.writeValueAsString MAPPER (->wire x)))
 
-(defn read-utf8 [^InputStream in]
-  (let [data (.readNBytes in (inc MAX_BODY_BYTES))]
-    (when (> (alength data) MAX_BODY_BYTES) (throw (ex-info "message too large" {})))
-    (str (.decode (.newDecoder StandardCharsets/UTF_8) (ByteBuffer/wrap data)))))
+(defn read-utf8
+  ([in] (read-utf8 in MAX_BODY_BYTES))
+  ([^InputStream in limit]
+   (let [data (.readNBytes in (inc limit))]
+     (when (> (alength data) limit) (throw (ex-info "message too large" {})))
+     (str (.decode (.newDecoder StandardCharsets/UTF_8) (ByteBuffer/wrap data))))))

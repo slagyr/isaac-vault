@@ -41,7 +41,7 @@
          clock #(Instant/now) issue-handle! #(str "s-" (integrity/nonce))}}]
   (when-not (and (string? db-path) (not-empty db-path)
                  (bytes? mac-key) (= 32 (alength ^bytes mac-key))
-                 (ifn? vault) (ifn? (:navigate! executor)) (ifn? (:perform! executor))
+                 (ifn? vault) (ifn? (:navigate! executor)) (or (ifn? (:perform! executor)) (ifn? (:guide! executor)))
                  (map? policy) (every? valid-policy? policy)
                  (pos-int? max-pending) (pos-int? per-action-per-minute))
     (throw (ex-info "invalid broker configuration" {})))
@@ -106,15 +106,21 @@
   (swap! requests assoc id (merge row (dissoc result :reason))))
 
 (defn- complete! [{:keys [lock requests vault executor issue-handle! sessions] :as broker}
-                  {:keys [id policy] :as row}]
+                  {:keys [id policy authorized-at action] :as row}]
   (let [published? (volatile! false)
-        retain! (fn [handle context result]
+        retain! (fn [handle context result guided?]
                   (locking lock
-                    (finish! broker row result)
-                    (session/put! sessions handle context row (now-ms broker))
-                    (vreset! published? true)))
-        result (execution/run! vault executor issue-handle!
-                               (merge (select-keys row [:action :params]) (select-keys policy [:ref :pin])) retain!)]
+                    (session/put! sessions handle context row
+                                  (+ (if guided? authorized-at (now-ms broker)) session/LIFETIME_MS)
+                                  (now-ms broker) guided?)
+                    (try
+                      (finish! broker row result)
+                      (vreset! published? true)
+                      (catch Exception e (session/drop! sessions handle) (throw e)))))
+        job (merge (select-keys row [:action :params]) (select-keys policy [:ref :pin]))
+        result (if (and (= action "login") (:guide! executor))
+                 (execution/open-sign-in! executor issue-handle! job retain!)
+                 (execution/run! vault executor issue-handle! job retain!))]
     (try
       (when-not @published? (finish! broker row result))
       (:status result)
@@ -127,6 +133,13 @@
                    (fn [{:keys [id params]}]
                      (transaction! broker #(store/audit! % {:event :session/collected :id id :site (:site params)})))))
 
+(defn guide! [{:keys [sessions vault] :as broker} handle command]
+  (session/guide! sessions handle command #(now-ms broker) vault
+                  (fn [{:keys [id params]} op label]
+                    (transaction! broker
+                      #(store/audit! % (cond-> {:event (keyword "sign-in" op) :id id :site (:site params) :sign-in handle}
+                                         label (assoc :field label)))))))
+
 (defn- throttle! [broker intent error reason]
   (transaction! broker #(store/audit! % {:event :request/throttled :reason reason
                                          :action (:action intent) :site (get-in intent [:params :site])}))
@@ -138,7 +151,9 @@
       (let [row (assoc intent :id (store/next-id! tx) :policy policy :nonce (integrity/nonce)
                        :origin (:origin verifier) :expires (+ now REQUEST_LIFETIME_MS))]
         (store/audit! tx (action-event row :request/created))
-        (assoc row :status (if (grants/reusable! tx mac-key (current-verifier broker) row now) "executing" "pending"))))))
+        (if (grants/reusable! tx mac-key (current-verifier broker) row now)
+          (assoc row :status "executing" :authorized-at now)
+          (assoc row :status "pending"))))))
 
 (defn- create! [{:keys [requests limits recent lock] :as broker} {:keys [action] :as intent} policy]
   (locking lock
@@ -196,7 +211,7 @@
           (when-not (grants/issue-and-claim! tx mac-key (dissoc row :status) proof verified now)
             (throw (ex-info "grant already claimed" {})))
           (store/audit! tx (assoc (action-event row :request/approved) :key (:label verified)))
-          (assoc row :status "executing"))))))
+          (assoc row :status "executing" :authorized-at now))))))
 
 (defn approve! [{:keys [lock requests] :as broker} id proof]
   (let [execution (locking lock
@@ -232,7 +247,7 @@
         (store/clear-terminal-attempts! tx)
         (if (pending? (now-ms broker) row)
           (do (store/audit! tx (assoc (action-event row :request/approved) :key "terminal"))
-              (assoc row :status "executing"))
+              (assoc row :status "executing" :authorized-at (now-ms broker)))
           "refused")))))
 
 (defn approve-terminal! [{:keys [lock requests] :as broker} id verify!]
