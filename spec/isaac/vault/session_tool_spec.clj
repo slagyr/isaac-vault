@@ -34,6 +34,41 @@
         (should= {"ok" true "blocked" ["https://assets.example:8443"] "blockedDestinationRedacted" true}
                  (json/parse-string (click! {"id" "s-1" "op" "click" "on" "Continue"}))))))
 
+  (it "omits nil and blank arguments that the sign-in operation does not use"
+    (let [calls (atom [])
+          guide! (:handler (sut/session-tool {}))]
+      (with-redefs [sut/socket-call! (fn [_ message]
+                                      (swap! calls conj message)
+                                      (case (:op message)
+                                        "look" {"page" {}}
+                                        "click" {"ok" true}
+                                        "finish" {"error" "not signed in"}))]
+        (should= ["{\"page\":{}}" "{\"ok\":true}" "{\"error\":\"not signed in\"}"]
+                 (mapv guide! [{"id" "s-1" "op" "look" "on" "" "with" nil}
+                               {"id" "s-1" "op" "click" "on" 1 "with" " \t"}
+                               {"id" "s-1" "op" "finish" "on" nil "with" ""}]))
+        (should= [{:id "s-1" :op "look"} {:id "s-1" :op "click" :on 1} {:id "s-1" :op "finish"}]
+                 @calls))))
+
+  (it "names a nonblank unused argument without showing its value or calling the broker"
+    (with-redefs [sut/socket-call! (fn [& _] (throw (AssertionError. "unexpected broker call")))]
+      (let [guide! (:handler (sut/session-tool {}))]
+        (should= ["Vault sign-in does not use on" "Vault sign-in does not use with" "Vault sign-in does not use on"]
+                 (mapv guide! [{"id" "s-1" "op" "look" "on" "fixture-marker"}
+                               {"id" "s-1" "op" "click" "on" 1 "with" "fixture-marker"}
+                               {"id" "s-1" "op" "finish" "on" 1}])))))
+
+  (it "names required sign-in arguments that are missing, nil, or blank"
+    (with-redefs [sut/socket-call! (fn [& _] (throw (AssertionError. "unexpected broker call")))]
+      (let [guide! (:handler (sut/session-tool {}))]
+        (doseq [[field args] [["id" {"op" "look"}]
+                              ["op" {"id" "s-1"}]
+                              ["on" {"id" "s-1" "op" "click"}]
+                              ["with" {"id" "s-1" "op" "type" "on" 1}]
+                              ["with" {"id" "s-1" "op" "fill" "on" 1}]]]
+          (should= (repeat 3 (str "Vault sign-in requires " field))
+                   (mapv guide! [args (assoc args field nil) (assoc args field " \n")]))))))
+
   (it "passes the fixed vault-read answer through to the agent"
     (let [reply {"error" "the vault could not read that value; try again"}]
       (with-redefs [sut/socket-call! (constantly reply)]
