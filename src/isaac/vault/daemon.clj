@@ -6,6 +6,7 @@
             [isaac.vault.enrollment :as enrollment]
             [isaac.vault.integrity :as integrity]
             [isaac.vault.json :as json]
+            [isaac.vault.local-address :as local]
             [isaac.vault.page :as page]
             [isaac.vault.request :as request]
             [isaac.vault.terminal :as terminal])
@@ -171,11 +172,12 @@
           (.sendResponseHeaders exchange status (alength bytes))
           (.write (.getResponseBody exchange) bytes))))))
 
-(defrecord Daemon [broker listeners sockets http client-address workers timer acceptors closed?]
+(defrecord Daemon [broker listeners sockets http client-address workers timer acceptors closed? local-listener]
   Closeable
   (close [_]
     (when (compare-and-set! closed? false true)
       (try
+        (when local-listener (.close ^Closeable local-listener))
         (doseq [listener listeners] (.close ^ServerSocketChannel listener))
         (.stop ^HttpServer http 0)
         (.shutdownNow workers)
@@ -209,8 +211,9 @@
 (defn start!
   "Starts a peer-checked Unix socket and a loopback HTTP listener behind a TLS relay."
   [{:keys [socket-path socket-group socket-agent-acl? admin-socket-path agent-user client-port approval-origin
-           terminal-socket-path approver-user terminal-approver-acl?] :as config}]
+           terminal-socket-path approver-user terminal-approver-acl? local-address] :as config}]
   (when-not (and (string? agent-user) (not-empty agent-user) (int? client-port) (<= 0 client-port 65535)
+                 (or (not (contains? config :local-address)) (local/valid? local-address))
                  (or (nil? terminal-socket-path) (not= "root" agent-user))
                  (or (nil? approver-user) (and (string? approver-user) (not-empty approver-user)
                                                (not= agent-user approver-user))))
@@ -235,7 +238,9 @@
         (.createContext http "/" (client-handler broker approval-origin))
         (.setExecutor http workers)
         (.start http)
-        (let [admin-listener (when admin-socket (bind! admin-socket cleanup))
+        (let [local-listener (when local-address (local/start! broker local-address))
+              _ (when local-listener (swap! cleanup conj #(.close ^Closeable local-listener)))
+              admin-listener (when admin-socket (bind! admin-socket cleanup))
               terminal-listener (when terminal-socket (bind! terminal-socket cleanup))
               _ (when admin-socket (set-socket-mode! admin-socket nil))
               _ (when terminal-socket
@@ -249,7 +254,7 @@
                                 (Thread/startVirtualThread #(socket-loop! server users handler workers timer slots)))
                               services)]
           (->Daemon broker (mapv first services) (remove nil? [socket admin-socket terminal-socket])
-                    http (.getAddress http) workers timer acceptors (atom false))))
+                    http (.getAddress http) workers timer acceptors (atom false) local-listener)))
       (catch Exception e
         (doseq [f (rseq @cleanup)] (try (f) (catch Exception _ nil)))
         (throw e)))))

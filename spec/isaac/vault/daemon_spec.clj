@@ -8,12 +8,13 @@
             [isaac.vault.store :as store]
             [isaac.vault.terminal :as terminal]
             [speclj.core :refer :all])
-  (:import (java.net URI StandardProtocolFamily UnixDomainSocketAddress)
+  (:import (java.net InetSocketAddress Socket SocketException URI StandardProtocolFamily UnixDomainSocketAddress)
            (java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers)
            (java.nio.channels Channels SocketChannel)
            (java.nio.file Files)
            (java.nio.file.attribute FileAttribute)
-           (java.time Duration Instant)))
+           (java.time Duration Instant)
+           (java.util HexFormat)))
 
 (def ORIGIN "https://approval.example:8443")
 
@@ -59,6 +60,21 @@
               (should (.isLoopbackAddress (.getAddress client-address)))
               (should= 200 (.statusCode response))
               (should= [] (json/read-json (.body response)))))))))
+
+  (it "never opens a local address unless configured"
+    (with-daemon {} (fn [daemon _] (should-be-nil (:local-listener daemon)))))
+
+  (it "binds the separate listener to IPv4 loopback and closes it with the daemon"
+    (let [digest (.formatHex (HexFormat/of) (integrity/sha256 (integrity/utf8 "not-a-real-pass")))]
+      (with-daemon {:local-address {:port 0 :passes {"runner" digest}}}
+        (fn [{:keys [local-listener] :as daemon} _]
+          (let [^java.net.ServerSocket bound (:listener local-listener)
+                port (:port local-listener)]
+            (should= "127.0.0.1" (.getHostAddress (.getInetAddress bound)))
+            (should-not= port (.getPort ^InetSocketAddress (:client-address daemon)))
+            (.close daemon)
+            (should-throw SocketException
+                          (with-open [peer (Socket.)] (.connect peer (InetSocketAddress. "127.0.0.1" (int port)) 1000))))))))
 
   (it "does not unlink a replacement socket path when closed twice"
     (with-daemon {}

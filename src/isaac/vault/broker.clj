@@ -28,7 +28,7 @@
 (def MAX_CONCURRENT_CALLS 4)
 
 (defrecord Broker [conn lock requests limits recent origin-refusals clock verifier policy mac-key vault executor
-                   issue-handle! witness! enrollment sessions call-recent call-slots call-transport secret-cache browser-uses]
+                   issue-handle! witness! enrollment sessions call-recent call-slots call-transport secret-cache browser-uses stream-uses]
   Closeable
   (close [_]
     (locking lock
@@ -72,11 +72,16 @@
                   (enrollment/open conn approval-origin enrollment #(.toEpochMilli ^Instant (clock)) witness!
                                    (fn [tx id count] (grants/advance-counter! tx mac-key id count))))
                 (session/open executor) (atom {}) (Semaphore. MAX_CONCURRENT_CALLS) call-transport
-                (cache/open #(.toEpochMilli ^Instant (clock))) (atom {}))
+                (cache/open #(.toEpochMilli ^Instant (clock))) (atom {}) (atom {}))
       (catch Exception e (.close conn) (throw e)))))
 
 (defn- current-verifier [{:keys [conn verifier enrollment]}]
-  (if enrollment (approval/verifier (:origin verifier) (store/active-keys conn)) verifier))
+  (if enrollment
+    (approval/verifier (:origin verifier) (store/active-keys conn))
+    (let [revoked (store/revoked-key-ids conn)]
+      (if (seq revoked)
+        (update verifier :entries (fn [entries] (into {} (remove #(revoked (:id (val %)))) entries)))
+        verifier))))
 
 (defn- transaction! [{:keys [conn witness!]} f] (store/transaction! conn witness! f))
 
@@ -86,7 +91,7 @@
   (locking conn
     (grants/usable? conn mac-key (current-verifier broker) authorization (now-ms broker))))
 
-(defn- refresh-retention! [{:keys [conn mac-key policy requests secret-cache browser-uses] :as broker} ref]
+(defn- refresh-retention! [{:keys [conn mac-key policy requests secret-cache browser-uses stream-uses] :as broker} ref]
   (let [now (now-ms broker)
         selectors (filter #(= ref (:ref (val %))) policy)
         terminal-expiry (reduce max 0 (for [row (vals @requests)
@@ -96,7 +101,7 @@
         (locking conn
           (let [verifier (current-verifier broker)]
             [(grants/live-until conn mac-key verifier selectors now)
-             (reduce max 0 (for [[_ {:keys [alias authorization]}] @browser-uses
+             (reduce max 0 (for [[_ {:keys [alias authorization]}] (concat @browser-uses @stream-uses)
                                  :when (and (= ref alias) (grants/usable? conn mac-key verifier authorization now))]
                              (:expires-at authorization)))]))]
     (cache/approved-until! secret-cache ref (max grant-expiry terminal-expiry use-expiry))))
@@ -193,8 +198,8 @@
                   {:keys [id policy authorized-at action] :as request}]
   (let [tickets (atom {})
         row (cond-> (assoc request :secret-tickets tickets)
-              ;; The request deadline limits claiming a per-use approval, not the claimed sign-in.
-              (and (= "login" action) (= :per-use (:tier policy)) (get-in request [:authorization :credential]))
+              ;; The request deadline limits claiming a per-use approval, not the claimed browser use.
+              (and (= :per-use (:tier policy)) (get-in request [:authorization :credential]))
               (assoc-in [:authorization :expires-at] (+ authorized-at session/LIFETIME_MS)))
         published? (volatile! false)
         ended! #(end-browser-use! broker row (not= :finished %))
@@ -324,18 +329,20 @@
               {:grant grant}))
         {:reply (ask-call! broker intent now)}))))
 
-(defn- claim-call! [{:keys [mac-key lock requests] :as broker} intent {:keys [id terminal?]}]
+(defn- claim-call! [{:keys [mac-key lock requests] :as broker} intent {:keys [id terminal?]} on-claim!]
   (locking lock
     (let [now (now-ms broker)
           claimed? (if terminal?
                      (let [row (get @requests id)]
                        (when (and (:terminal-call row) (< now (:expires row)))
                          (swap! requests update id dissoc :terminal-call)
-                         true))
+                         {:expires-at (:expires row)}))
                      (transaction! broker #(grants/claim-call! % mac-key (current-verifier broker) intent now id)))]
-      (when (and claimed? (or terminal? (= :per-use (get-in intent [:policy :tier]))))
-        (refresh-retention! broker (get-in intent [:policy :ref])))
-      claimed?)))
+      (when claimed?
+        (when on-claim! (on-claim! claimed?))
+        (when (or terminal? (= :per-use (get-in intent [:policy :tier])))
+          (refresh-retention! broker (get-in intent [:policy :ref])))
+        claimed?))))
 
 (defn- audit-call! [broker site {:keys [method path]} redact code]
   ;; Method and path came from the agent. Even a coincidental match must not publish a credential.
@@ -345,19 +352,24 @@
                                            :code code}))
     (catch Exception _ (.println System/err (json/write-json {:event "call/audit-failed"})))))
 
+(defn- resolve-call-key! [broker ref id]
+  (let [deadline (+ (System/nanoTime) (* 1000000 onepassword/TIMEOUT_MS))]
+    (try (resolve-secret! broker ref [:key] {:id id :clock (:clock broker)
+                                              :remaining #(quot (- deadline (System/nanoTime)) 1000000)})
+         (catch Exception _ nil))))
+
+(defn- key-value? [key]
+  (and (string? key) (re-matches #"[!-~](?:[ -~]*[!-~])?" key)))
+
 (defn- send-call! [{:keys [secret-cache call-transport] :as broker} {:keys [policy params] :as intent} call grant]
-  (let [deadline (+ (System/nanoTime) (* 1000000 onepassword/TIMEOUT_MS))
-        {:keys [values tickets]} (try (resolve-secret! broker (:ref policy) [:key]
-                                                     {:id (:id grant) :clock (:clock broker)
-                                                      :remaining #(quot (- deadline (System/nanoTime)) 1000000)})
-                                      (catch Exception _ nil))
+  (let [{:keys [values tickets]} (resolve-call-key! broker (:ref policy) (:id grant))
         key (:key values)]
-    (if-not (and key (re-matches #"[!-~](?:[ -~]*[!-~])?" key))
+    (if-not (key-value? key)
       {:error "call key unavailable"}
       (let [state (atom {})
             transport (merge policy (select-keys call-transport [:ssl :timeout-ms])
                              {:reject-key! #(cache/discard! secret-cache tickets)})
-            reply (call-http/send! transport call key #(claim-call! broker intent grant) state)]
+            reply (call-http/send! transport call key #(claim-call! broker intent grant nil) state)]
         (when (:sent? @state)
           (audit-call! broker (:site params) call (call-http/redactor key) (:code reply)))
         reply))))
@@ -376,6 +388,41 @@
                     {:keys [grant reply]} (reserve-call! broker intent)]
                 (or reply (send-call! broker intent prepared grant)))
               (finally (.release call-slots))))))
+
+(defn prepare-stream! [{:keys [policy secret-cache] :as broker} site target]
+  (let [settings (get policy ["call" site])]
+    (if-not (and (:allowed-calls settings) (not (:error target)) (call/allowed? settings target))
+      {:reply {:error "call not allowed"}}
+      (let [intent {:action "call" :params {:site site} :policy settings}
+            {:keys [grant reply]} (reserve-call! broker intent)]
+        (if reply {:reply reply}
+            (let [field [(:ref settings) :key]
+                  {:keys [values tickets]} (resolve-call-key! broker (first field) (:id grant))
+                  key (:key values)]
+              (if-not (key-value? key) {:reply {:error "call key unavailable"}}
+                      {:intent intent :grant grant :key key :generation (get tickets field)
+                       :key-live? #(cache/live-ticket? secret-cache field (get tickets field))
+                       :discard-key! #(cache/discard! secret-cache tickets)})))))))
+
+(defn claim-stream! [broker intent grant stop! expires-at]
+  (claim-call! broker intent grant
+               (fn [authorization]
+                 (vreset! expires-at (:expires-at authorization))
+                 (swap! (:stream-uses broker) assoc stop!
+                        {:authorization authorization :alias (get-in intent [:policy :ref])}))))
+
+(defn finish-stream! [{:keys [lock stream-uses secret-cache] :as broker} stop!]
+  (locking lock
+    (let [[before _] (swap-vals! stream-uses dissoc stop!)
+          ref (get-in before [stop! :alias])]
+      (when (and ref (some #{ref} (cache/aliases secret-cache))) (refresh-retention! broker ref)))))
+
+(defn audit-stream! [broker {:keys [site method path code bytes pass]} redact]
+  (try
+    (transaction! broker #(store/audit! % {:event :call/streamed :time (str ((:clock broker)))
+                                           :site (redact site) :method (redact method) :path (redact path)
+                                           :code code :bytes bytes :pass (redact pass)}))
+    (catch Exception _ (.println System/err (json/write-json {:event "call/audit-failed"})))))
 
 (defn- refuse! [tx id reason]
   (store/audit! tx {:event :request/refused :id id :reason reason})
@@ -474,14 +521,24 @@
             "denied")
         "refused"))))
 
-(defn- revoke! [{:keys [lock secret-cache] :as broker} revoke!]
+(defn- revoke! [{:keys [lock secret-cache stream-uses] :as broker} revoke!]
   (locking lock
     (when (revoke!)
       (doseq [ref (cache/aliases secret-cache)] (refresh-retention! broker ref))
+      (doseq [[stop! row] @stream-uses :when (not (authorization-active? broker row))] (stop!))
       true)))
 
 (defn revoke-grant! [{:keys [mac-key] :as broker} id]
   (revoke! broker #(transaction! broker (fn [tx] (grants/revoke! tx mac-key id)))))
 
-(defn revoke-key! [{:keys [conn witness!] :as broker} id]
-  (revoke! broker #(enrollment/revoke! conn witness! id)))
+(defn revoke-key! [{:keys [conn witness! enrollment verifier] :as broker} id]
+  (revoke! broker
+           #(if enrollment
+              (enrollment/revoke! conn witness! id)
+              (let [matches (filter (fn [{:keys [label] credential-id :id}] (or (= label id) (= credential-id id)))
+                                    (vals (:entries verifier)))]
+                (when (= 1 (count matches))
+                  (transaction! broker (fn [tx]
+                                         (when (store/revoke-configured-key! tx (first matches))
+                                           (store/audit! tx {:event :key/revoked})
+                                           true))))))))

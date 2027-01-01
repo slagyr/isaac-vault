@@ -22,7 +22,8 @@
 (defn challenge [{:keys [id action params nonce expires origin policy]}]
   (integrity/hash-edn (cond-> ["isaac-vault/approval/v1" id action (into (sorted-map) params) nonce expires origin
                               (mapv #(get policy %) [:tier :lease-seconds :ref :pin])]
-                       (= "call" action) (conj (mapv #(get policy %) [:header :prefix :allowed-calls :calls-per-minute])))))
+                       (= "call" action) (conj (mapv #(get policy %) [:header :prefix :allowed-calls :calls-per-minute]))
+                       (and (= "call" action) (contains? policy :forward-headers)) (conj (:forward-headers policy)))))
 
 (defn- duration-text [seconds]
   (let [duration (Duration/ofSeconds seconds)

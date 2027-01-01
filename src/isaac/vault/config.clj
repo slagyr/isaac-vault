@@ -5,6 +5,7 @@
             [isaac.vault.browser :as browser]
             [isaac.vault.integrity :as integrity]
             [isaac.vault.json :as json]
+            [isaac.vault.local-address :as local]
             [isaac.vault.onepassword :as onepassword])
   (:import (java.io PushbackReader StringReader)
            (java.nio.file Files LinkOption Path StandardOpenOption)
@@ -48,9 +49,10 @@
         (and (string? value) (boolean (re-matches #"op://[^\r\n]+" value))))))
 
 (defn load! [file]
-  (let [{:keys [mac-key-file token-file onepassword executor-factory browser policy] :as cfg} (read-config! file)
+  (let [{:keys [mac-key-file token-file onepassword executor-factory browser policy local-address] :as cfg} (read-config! file)
         references (:references onepassword)]
-    (when-not (and (map? policy) (every? broker/valid-policy? policy)
+    (when-not (and (or (not (contains? cfg :local-address)) (local/valid? local-address))
+                   (map? policy) (every? broker/valid-policy? policy)
                    (every? #(call-reference? references %) policy))
       (throw (ex-info "invalid broker configuration" {})))
     (when (and executor-factory browser) (throw (ex-info "choose one executor" {})))

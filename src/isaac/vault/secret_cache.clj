@@ -34,6 +34,13 @@
 (defn -remembered-count [^SecretCache cache]
   (count (for [{:keys [fields]} (vals @(.-state cache)) entry (vals fields) :when (contains? entry :value)] entry)))
 
+(defn live-ticket? [^SecretCache cache [ref field] ticket]
+  (let [snapshot @(.-state cache)
+        now ((.-now cache))
+        alias (get snapshot ref)
+        entry (get-in alias [:fields field])]
+    (and ticket (< now (:expires alias 0)) (< now (:expires entry 0)) (identical? ticket (:ticket entry)))))
+
 (defn- drop-alias! [state ref]
   (let [{:keys [fields] :as alias} (get @state ref)]
     (swap! state dissoc ref)

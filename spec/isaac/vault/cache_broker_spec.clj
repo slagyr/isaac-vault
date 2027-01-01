@@ -5,6 +5,7 @@
             [isaac.vault.call-http :as http]
             [isaac.vault.daemon :as daemon]
             [isaac.vault.integrity :as integrity]
+            [isaac.vault.execution :as execution]
             [isaac.vault.json :as json]
             [isaac.vault.store :as store]
             [speclj.core :refer :all])
@@ -39,7 +40,8 @@
                  :mac-key (byte-array 32) :issue-handle! (constantly "s-1")
                  :policy (merge (into {} (map (fn [[site seconds]] [["call" site] (call-policy seconds)])) APPROVALS)
                                 {["login" "orchard"] {:tier :lease :lease-seconds 30 :ref "fruit" :pin "https://fruit.example"}
-                                 ["login" "grove"] {:tier :per-use :ref "fruit" :pin "https://fruit.example"}})
+                                 ["login" "grove"] {:tier :per-use :ref "fruit" :pin "https://fruit.example"}
+                                 ["checkout" "grove"] {:tier :per-use :ref "fruit" :pin "https://fruit.example"}})
                  :vault (fn [ref fields]
                           (swap! @reads conj [ref (set fields)])
                           (zipmap fields (repeat @@value)))
@@ -162,6 +164,18 @@
           proof (auth/assertion @first-key challenge ORIGIN)]
       (swap! @clock #(.plusSeconds % 300))
       (should= "refused" (broker/approve! @service login proof))))
+
+  (it "lets checkout read until five minutes after late approval"
+    (let [id (:id (broker/request! @service "checkout" {:site "grove" :max 1}))
+          now @clock]
+      (swap! now #(.plusSeconds % 270))
+      (with-redefs [execution/run! (fn [read! _ _ _ _]
+                                    (swap! now #(.plusSeconds % 299))
+                                    (should= {:password "orchard-credential"} (read! "fruit" [:password]))
+                                    (swap! now #(.plusSeconds % 1))
+                                    (should-be-nil (read! "fruit" [:password]))
+                                    {:status "approved" :result "checked out"})]
+        (approve! @service @first-key id))))
 
   (context "a per-use sign-in approved at 4:30"
     (with login (ask! @service "login" "grove"))

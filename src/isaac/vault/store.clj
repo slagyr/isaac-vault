@@ -146,5 +146,13 @@
 (defn revoke-key! [conn key-id]
   (pos? (execute! conn ["UPDATE approver SET revoked = 1 WHERE revoked = 0 AND (id = ? OR label = ?)" key-id key-id])))
 
+(defn revoked-key-ids [conn]
+  (locking conn (into #{} (map :id) (query conn ["SELECT id FROM approver WHERE revoked = 1"]))))
+
+(defn revoke-configured-key! [conn {:keys [id label user-handle cose]}]
+  (pos? (execute! conn [(str "INSERT INTO approver (id,label,handle,cose,revoked) VALUES (?,?,?,?,1) "
+                             "ON CONFLICT(id) DO UPDATE SET revoked = 1 WHERE revoked = 0")
+                        id label user-handle cose])))
+
 (defn audit-checkpoints [conn]
   (locking conn (query conn ["SELECT seq, digest FROM audit ORDER BY seq"])))

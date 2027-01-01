@@ -57,10 +57,13 @@
      (apply str (map #(format "\\u%04x" (int %)) text))
      (.encodeToString (Base64/getEncoder) bytes) (.encodeToString (Base64/getUrlEncoder) bytes)]))
 
-(defn redactor [^String value]
-  (let [forms (->> [value (.toUpperCase value Locale/ROOT) (.toLowerCase value Locale/ROOT)]
-                   distinct (mapcat variants) (mapcat #(vector % (str/replace % #"=+$" "")))
-                   (remove empty?) distinct (sort-by count >))]
+(defn key-forms [^String value]
+  (->> [value (.toUpperCase value Locale/ROOT) (.toLowerCase value Locale/ROOT)]
+       distinct (mapcat variants) (mapcat #(vector % (str/replace % #"=+$" "")))
+       (remove empty?) distinct (sort-by count >)))
+
+(defn redactor [value]
+  (let [forms (key-forms value)]
     {:overlap (dec (count (first forms)))
      :pattern (Pattern/compile (str/join "|" (map #(Pattern/quote %) forms)) Pattern/CASE_INSENSITIVE)}))
 
