@@ -213,7 +213,9 @@
     (should-contain "502" (request! @listener "/fruit/fruit" (authorized-headers)))
     (reset! @response (fn [_] nil))
     (should-contain "call may have gone through" (request! @listener "/fruit/fruit" (authorized-headers)))
-    (should= (repeat 3 "/fruit") (map :target @@recorded)))
+    (reset! @response [503 {"Retry-After" "0"} "service busy"])
+    (should-contain "service busy" (request! @listener "/fruit/fruit" (authorized-headers)))
+    (should= (repeat 4 "/fruit") (map :target @@recorded)))
 
   (it "reuses a warm connection, drops it on a key rejection, and does not retry the 401"
     (approve! @service @credential)
@@ -352,14 +354,21 @@
     (should-not= (:port (second @@recorded)) (:port (last @@recorded)))
     (should= 3 (count @@recorded)))
 
-  (it "latest approval is checked after key resolution and before sending"
-    (let [service-ref (atom nil)
-          options (assoc @options :vault (fn [_ _] (broker/revoke-grant! @service-ref "req-1") {:key KEY}))]
+  (it "does not send a call when its approval ends at the send boundary but the key is still cached"
+    (let [clock @clock send-upstream! http/send!
+          ;; Another standing approval keeps the same key cached after the selected lease expires.
+          policy (get-in @options [:policy ["call" "fruit"]])
+          options (assoc @options :policy {["call" "fruit"] (assoc policy :tier :lease :lease-seconds 2)
+                                          ["call" "grove"] policy})]
       (with-open [service (broker/open! options) local (sut/start! service {:port 0 :passes PASSES})]
-        (reset! service-ref service)
+        (let [id (:id (broker/request! service "call" {:site "grove"}))
+              challenge (get-in (json/read-json (broker/challenge-options service id)) ["publicKey" "challenge"])]
+          (should= "approved" (broker/approve! service id (auth/assertion @credential challenge ORIGIN))))
         (approve! service @credential)
-        (let [reply (request! local "/fruit/fruit" (authorized-headers))]
-          (should (or (.contains reply "403") (.contains reply "502"))))
+        (with-redefs [http/send! (fn [& args]
+                                  (swap! clock #(.plusSeconds % 2))
+                                  (apply send-upstream! args))]
+          (should-contain "403" (request! local "/fruit/fruit" (authorized-headers))))
         (should= [] @@recorded))))
 
   (it "cuts silent in-progress streams on lease expiry, without a successful final chunk"
@@ -395,10 +404,20 @@
               (should-throw EOFException (piece! in))))
           (finally (deliver release true))))))
 
+  (it "closes an unfinished upload at the silence deadline without sending it"
+    (let [options (update @options :call-transport assoc :local-silence-ms 500)]
+      (with-open [service (broker/open! options) local (sut/start! service {:port 0 :passes PASSES})
+                  peer (connect local)]
+        (approve! service @credential)
+        (upload-head! peer local "" "Content-Length: 2\r\n")
+        (send! peer "x")
+        (should= -1 (.read (.getInputStream peer)))
+        (should= [] @@recorded))))
+
   (it "cancels the upstream immediately when the program disconnects or the listener stops"
     (approve! @service @credential)
     (doseq [disconnect! [(fn [_ peer] (.close ^Socket peer)) (fn [local _] (.close ^Closeable local))]]
-      (let [release (promise) severed (promise)]
+      (let [release (promise) severed (promise) cancelled (promise) send-upstream! http/send!]
         (reset! @response
                 (fn [exchange]
                   (.sendResponseHeaders exchange 200 0)
@@ -408,15 +427,22 @@
                     (when (deref release 3000 nil)
                       (try (dotimes [_ 1024] (.write out buffer) (.flush out))
                            (catch IOException _ (deliver severed true)))))))
-        (with-open [local (sut/start! @service {:port 0 :passes PASSES}) peer (connect local)]
-          (send! peer (str "POST /fruit/fruit HTTP/1.1\r\nHost: localhost:" (:port local) "\r\n"
-                           (authorized-headers) "\r\n"))
-          (let [in (BufferedInputStream. (.getInputStream peer))]
-            (should-contain "200" (response-head! in))
-            (should= "begin!" (piece! in))
-            (disconnect! local peer)
-            (deliver release true)
-            (should= true (deref severed 2500 nil)))))))
+        (with-redefs [http/send! (fn [client settings outbound key pool hooks]
+                                  (send-upstream! client settings outbound key pool
+                                                  (update hooks :install-cancel!
+                                                          (fn [install!]
+                                                            (fn [abort!]
+                                                              (install! #(do (abort!) (deliver cancelled true))))))))]
+          (with-open [local (sut/start! @service {:port 0 :passes PASSES}) peer (connect local)]
+            (upload-head! peer local "" "")
+            (let [in (BufferedInputStream. (.getInputStream peer))]
+              (should-contain "200" (response-head! in))
+              (should= "begin!" (piece! in))
+              (try
+                (disconnect! local peer)
+                (should= true (deref cancelled 2000 nil))
+                (finally (deliver release true)))
+              (should= true (deref severed 2500 nil))))))))
 
   (it "admits 32 streams, refuses the 33rd, and leaves agent calls available"
     (let [reached (CountDownLatch. 32) release (promise)
