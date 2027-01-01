@@ -33,10 +33,12 @@
 
 (defn agent [broker message]
   (try
-    (let [{:strs [op id action params] :as payload} (parse message)]
+    (let [{:strs [op id action params site method path body] :as payload} (parse message)]
       (case op
         "request" (if (= #{"op" "action" "params"} (set (keys payload)))
                     (broker/request! broker action (params-map params)) INVALID)
+        "call" (if (#{#{"op" "site" "method" "path"} #{"op" "site" "method" "path" "body"}} (set (keys payload)))
+                 (broker/call! broker site {:method method :path path :body body}) INVALID)
         "status" (if (and (= #{"op" "id"} (set (keys payload))) (request/id? id))
                    (broker/status broker id) INVALID)
         "session" (if (and (= #{"op" "id"} (set (keys payload))) (session/id? id))

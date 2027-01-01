@@ -41,12 +41,18 @@
   ((requiring-resolve factory)))
 
 (defn load! [file]
-  (let [{:keys [mac-key-file token-file onepassword executor-factory browser] :as cfg} (read-config! file)
-        resolver (onepassword/sdk-resolver onepassword #(str/trim (read-private! token-file)))]
+  (let [{:keys [mac-key-file token-file onepassword executor-factory browser policy] :as cfg} (read-config! file)]
+    (when-not (and (map? policy)
+                   (every? (fn [[[action _] {:keys [ref]}]]
+                             (or (not= "call" action) (contains? (get-in onepassword [:references ref]) :key)))
+                           policy))
+      (throw (ex-info "invalid broker configuration" {})))
+    (let [resolver (onepassword/sdk-resolver onepassword #(str/trim (read-private! token-file)))]
     (when (and executor-factory browser) (throw (ex-info "choose one executor" {})))
     (-> (dissoc cfg :onepassword :mac-key-file :token-file :executor-factory :browser)
         (assoc :mac-key (integrity/decode (str/trim (read-private! mac-key-file)))
                :vault (onepassword/vault (:references onepassword) resolver)
-               :executor (if browser
+               :executor (cond
+                           browser
                            (browser/executor (assoc browser :private-root (str (.getParent (.toAbsolutePath (Path/of ^String file (make-array String 0)))))))
-                           (executor! executor-factory))))))
+                           executor-factory (executor! executor-factory)))))))

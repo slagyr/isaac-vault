@@ -7,7 +7,7 @@
            (java.nio.file Files Path)
            (java.util.concurrent Callable Executors TimeUnit TimeoutException)))
 
-(def FIELDS #{:username :password :one-time-code :card-number :expiration :cvv})
+(def FIELDS #{:key :username :password :one-time-code :card-number :expiration :cvv})
 (def CATEGORIES #{"timeout" "refused" "rate-limited" "network" "not-found" "no-value" "adapter-failed" "other"})
 (def RETRYABLE #{"timeout" "network" "rate-limited" "other"})
 (def TIMEOUT_MS 20000)

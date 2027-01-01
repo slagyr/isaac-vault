@@ -1,5 +1,7 @@
 (ns isaac.vault.broker
   (:require [isaac.vault.approval :as approval]
+            [isaac.vault.call :as call]
+            [isaac.vault.call-http :as call-http]
             [isaac.vault.enrollment :as enrollment]
             [isaac.vault.execution :as execution]
             [isaac.vault.grants :as grants]
@@ -10,7 +12,8 @@
             [isaac.vault.store :as store])
   (:import (java.io Closeable)
            (java.sql Connection)
-           (java.time Instant)))
+           (java.time Instant)
+           (java.util.concurrent Semaphore)))
 
 (def REQUEST_LIFETIME_MS 300000)
 (def MAX_LEASE_SECONDS (* 30 24 60 60))
@@ -20,30 +23,35 @@
 (def DEFAULT_MAX_PENDING 10)
 (def DEFAULT_PER_ACTION_PER_MINUTE 5)
 (def HTTP_ORIGIN_AUDIT_WINDOW_MS 60000)
+(def MAX_CONCURRENT_CALLS 4)
 
 (defrecord Broker [conn lock requests limits recent origin-refusals clock verifier policy mac-key vault executor
-                   issue-handle! witness! enrollment sessions]
+                   issue-handle! witness! enrollment sessions call-recent call-slots call-transport]
   Closeable
   (close [_]
     (locking lock (.close ^Closeable sessions) (.close ^Connection conn))))
 
-(defn- valid-policy? [[[action site] {:keys [tier lease-seconds ref pin]}]]
-  (and (contains? request/ACTIONS action) (request/site? site)
-       (string? ref) (not-empty ref) (approval/https-origin? pin)
-       (case tier
-         :standing (and (= action "login") (nil? lease-seconds))
-         :per-use (nil? lease-seconds)
-         :lease (and (= action "login") (int? lease-seconds) (<= 1 lease-seconds MAX_LEASE_SECONDS))
-         false)))
+(defn valid-policy? [[[action site] {:keys [tier lease-seconds ref pin] :as policy}]]
+  (let [reusable? (#{"login" "call"} action)]
+    (and (contains? request/ACTIONS action) (request/site? site)
+         (string? ref) (not-empty ref) (approval/https-origin? pin)
+         (or (not= "call" action) (call/policy? policy))
+         (case tier
+           :standing (and reusable? (nil? lease-seconds))
+           :per-use (nil? lease-seconds)
+           :lease (and reusable? (int? lease-seconds) (<= 1 lease-seconds MAX_LEASE_SECONDS))
+           false))))
 
 (defn open!
   [{:keys [db-path approval-origin credentials clock policy mac-key vault executor issue-handle! witness! enrollment
-           max-pending per-action-per-minute]
+           max-pending per-action-per-minute call-transport]
     :or {max-pending DEFAULT_MAX_PENDING per-action-per-minute DEFAULT_PER_ACTION_PER_MINUTE
          clock #(Instant/now) issue-handle! #(str "s-" (integrity/nonce))}}]
   (when-not (and (string? db-path) (not-empty db-path)
                  (bytes? mac-key) (= 32 (alength ^bytes mac-key))
-                 (ifn? vault) (ifn? (:navigate! executor)) (or (ifn? (:perform! executor)) (ifn? (:guide! executor)))
+                 (ifn? vault)
+                 (or (and (ifn? (:navigate! executor)) (or (ifn? (:perform! executor)) (ifn? (:guide! executor))))
+                     (and (nil? executor) (every? #(= "call" (ffirst %)) policy)))
                  (map? policy) (every? valid-policy? policy)
                  (pos-int? max-pending) (pos-int? per-action-per-minute))
     (throw (ex-info "invalid broker configuration" {})))
@@ -56,7 +64,7 @@
                 (when enrollment
                   (enrollment/open conn approval-origin enrollment #(.toEpochMilli ^Instant (clock)) witness!
                                    (fn [tx id count] (grants/advance-counter! tx mac-key id count))))
-                (session/open executor))
+                (session/open executor) (atom {}) (Semaphore. MAX_CONCURRENT_CALLS) call-transport)
       (catch Exception e (.close conn) (throw e)))))
 
 (defn- current-verifier [{:keys [conn verifier enrollment]}]
@@ -169,7 +177,7 @@
       (let [row (assoc intent :id (store/next-id! tx) :policy policy :nonce (integrity/nonce)
                        :origin (:origin verifier) :expires (+ now REQUEST_LIFETIME_MS))]
         (store/audit! tx (action-event row :request/created))
-        (if (grants/reusable! tx mac-key (current-verifier broker) row now)
+        (if (and (not= "call" (:action row)) (grants/reusable! tx mac-key (current-verifier broker) row now))
           (assoc row :status "executing" :authorized-at now)
           (assoc row :status "pending"))))))
 
@@ -190,13 +198,95 @@
           (swap! requests assoc (:id row) row)
           row)))))
 
+(defn- call-grant [{:keys [mac-key] :as broker} intent now]
+  (let [row (transaction! broker #(grants/active! % mac-key (current-verifier broker) intent now))]
+    (or (when row {:id (:id row)})
+        (some (fn [row]
+                (when (and (:terminal-call row) (= (:policy intent) (:policy row))
+                           (= (:params intent) (:params row)) (< now (:expires row)))
+                  {:id (:id row) :terminal? true}))
+              (vals @(:requests broker))))))
+
+(defn- ask-call! [{:keys [requests] :as broker} intent now]
+  (let [{:keys [policy params]} intent]
+    (if-let [existing (some #(when (and (= "call" (:action %)) (= params (:params %)) (= policy (:policy %))
+                                       (pending? now %)) %)
+                            (vals @requests))]
+      (select-keys existing [:id :status])
+      (select-keys (create! broker (dissoc intent :policy) policy) [:id :status :error]))))
+
 (defn request! [broker action params]
   (let [{:keys [error] :as intent} (request/validate action params)]
     (if error intent
         (if-let [policy (get (:policy broker) [action (:site params)])]
-          (let [{:keys [id status] :as row} (create! broker intent policy)]
-            (if (:error row) row {:id id :status (if (= "executing" status) (complete! broker row) status)}))
+          (if (= "call" action)
+            (locking (:lock broker)
+              (let [now (now-ms broker)
+                    intent (assoc intent :policy policy)]
+                (if-let [grant (call-grant broker intent now)]
+                  {:id (:id grant) :status "approved"}
+                  (ask-call! broker intent now))))
+            (let [{:keys [id status] :as row} (create! broker intent policy)]
+              (if (:error row) row {:id id :status (if (= "executing" status) (complete! broker row) status)})))
           {:error "unknown site"}))))
+
+(defn- reserve-call! [{:keys [call-recent lock] :as broker} intent]
+  (locking lock
+    (let [now (now-ms broker)
+          site (get-in intent [:params :site])
+          recent (filterv #(< (- now %) RATE_WINDOW_MS) (get @call-recent site))]
+      (if-let [grant (call-grant broker intent now)]
+        (if (<= (get-in intent [:policy :calls-per-minute] call/DEFAULT_CALLS_PER_MINUTE) (count recent))
+          {:reply {:error "call rate limited"}}
+          (do (swap! call-recent assoc site (conj recent now)) {:grant grant}))
+        {:reply (ask-call! broker intent now)}))))
+
+(defn- claim-call! [{:keys [mac-key lock requests] :as broker} intent {:keys [id terminal?]}]
+  (locking lock
+    (let [now (now-ms broker)]
+      (if terminal?
+        (let [row (get @requests id)]
+          (when (and (:terminal-call row) (< now (:expires row)))
+            (swap! requests update id dissoc :terminal-call)
+            true))
+        (transaction! broker #(grants/claim-call! % mac-key (current-verifier broker) intent now id))))))
+
+(defn- audit-call! [broker site {:keys [method path]} redact code]
+  ;; Method and path came from the agent. Even a coincidental match must not publish a credential.
+  (try
+    (transaction! broker #(store/audit! % {:event :call/answered :site (call-http/scrub redact site)
+                                           :method (call-http/scrub redact method) :path (call-http/scrub redact path)
+                                           :code code}))
+    (catch Exception _ (.println System/err "{\"event\":\"call/audit-failed\"}"))))
+
+(defn- send-call! [{:keys [vault call-transport] :as broker} {:keys [policy params] :as intent} call grant]
+  (let [deadline (+ (System/nanoTime) (* 1000000 onepassword/TIMEOUT_MS))
+        key (try (:key (onepassword/read! vault (:ref policy) [:key]
+                                          {:id (:id grant) :clock (:clock broker)
+                                           :remaining #(quot (- deadline (System/nanoTime)) 1000000)}))
+                 (catch Exception _ nil))]
+    (if-not (and key (re-matches #"[!-~]+(?:[ ]+[!-~]+)*" key))
+      {:error "call key unavailable"}
+      (let [state (atom {})
+            reply (call-http/send! (merge policy call-transport) call key #(claim-call! broker intent grant) state)]
+        (when (:sent? @state)
+          (audit-call! broker (:site params) call (call-http/redactor key) (:code reply)))
+        reply))))
+
+(defn call! [{:keys [policy ^Semaphore call-slots] :as broker} site args]
+  (let [settings (when (request/site? site) (get policy ["call" site]))
+        prepared (call/prepare args)]
+    (cond
+      (not (request/site? site)) {:error "invalid site"}
+      (nil? settings) {:error "unknown site"}
+      (:error prepared) prepared
+      (not (call/allowed? settings prepared)) {:error "call not allowed"}
+      (not (.tryAcquire call-slots)) {:error "calls busy"}
+      :else (try
+              (let [intent {:action "call" :params {:site site} :policy settings}
+                    {:keys [grant reply]} (reserve-call! broker intent)]
+                (or reply (send-call! broker intent prepared grant)))
+              (finally (.release call-slots))))))
 
 (defn- refuse! [tx id reason]
   (store/audit! tx {:event :request/refused :id id :reason reason})
@@ -229,14 +319,15 @@
           (when-not (grants/issue-and-claim! tx mac-key (dissoc row :status) proof verified now)
             (throw (ex-info "grant already claimed" {})))
           (store/audit! tx (assoc (action-event row :request/approved) :key (:label verified)))
-          (assoc row :status "executing" :authorized-at now))))))
+          (if (= "call" (:action row)) (assoc row :status "approved")
+              (assoc row :status "executing" :authorized-at now)))))))
 
 (defn approve! [{:keys [lock requests] :as broker} id proof]
   (let [execution (locking lock
                     (when-let [row (get @requests id)]
                       (let [claimed (transaction! broker #(authorize! % broker row proof))]
                         (when claimed (swap! requests assoc id claimed) claimed))))]
-    (if execution (do (complete! broker execution) "approved") "refused")))
+    (if execution (do (when-not (= "call" (:action execution)) (complete! broker execution)) "approved") "refused")))
 
 (defn- terminal-locked? [now {:keys [locked-until]}]
   (and locked-until (< now locked-until)))
@@ -265,7 +356,8 @@
         (store/clear-terminal-attempts! tx)
         (if (pending? (now-ms broker) row)
           (do (store/audit! tx (assoc (action-event row :request/approved) :key "terminal"))
-              (assoc row :status "executing" :authorized-at (now-ms broker)))
+              (if (= "call" (:action row)) (assoc row :status "approved" :terminal-call true)
+                (assoc row :status "executing" :authorized-at (now-ms broker))))
           "refused")))))
 
 (defn approve-terminal! [{:keys [lock requests] :as broker} id verify!]
@@ -275,7 +367,7 @@
                     (when (map? outcome) (swap! requests assoc id outcome))
                     outcome))]
     ;; No assertion exists to re-verify on grant reuse; terminal approval authorizes this request only.
-    (if (map? outcome) (do (complete! broker outcome) "approved") outcome)))
+    (if (map? outcome) (do (when-not (= "call" (:action outcome)) (complete! broker outcome)) "approved") outcome)))
 
 (defn deny! [{:keys [lock requests] :as broker} id]
   (locking lock
