@@ -4,13 +4,13 @@
   (:require [clojure.string :as str] [isaac.vault.view :as view] [org.httpkit.server :as http]))
 
 ;; ---- mock data ------------------------------------------------------------------------------
-(def TASKS {:id "req-7" :action "call" :site "task-board" :address "tasks.marigold.example" :may "Change a task" :left "4 min" :asked "1 min ago" :by "Scrapper" :isaac "Marigold" :length "month" :longest "standing"})
-(def SHOP {:id "req-8" :action "login" :site "practice-shop" :address "shop.marigold.example" :may "Sign in as the agents' account" :left "2 min" :asked "3 min ago" :by "Stella" :isaac "Longwave" :length "once" :longest "month"})
-(def MODEL {:id "req-9" :action "call" :site "marigold-model" :address "model.marigold.example" :may "Ask the model" :left "5 min" :asked "just now" :by "Stella" :isaac "Longwave" :length "standing" :longest "standing"})
-(def LONG {:id "req-10" :action "login" :site "the-very-long-name-of-a-site-nobody-shortened-in-time" :address "a-rather-long-subdomain.of-some.department.marigold.example" :may "Sign in as the agents' account" :left "1 min" :asked "4 min ago" :by "An agent with a rather long name" :isaac "Marigold" :length "once" :longest "day"})
-(def APPROVALS [{:id "a1" :action "call" :site "marigold-model" :ends "Until you end it" :used "412 today" :isaac "Longwave"}
-                {:id "a2" :action "call" :site "task-board" :ends "29 days left" :days 29 :of 30 :used "3 today" :isaac "Marigold"}
-                {:id "a3" :action "login" :site "practice-shop" :ends "2 hours left" :isaac "Longwave" :days 2 :of 24 :used "Not used yet"}])
+(def TASKS {:id "req-7" :action "call" :site "task-board" :address "tasks.marigold.example" :may "Change a task" :left "4 min" :asked "1 min ago" :by "Scrapper" :length "month" :longest "standing"})
+(def SHOP {:id "req-8" :action "login" :site "practice-shop" :address "shop.marigold.example" :may "Sign in as the agents' account" :left "2 min" :asked "3 min ago" :by "Stella" :length "once" :longest "month"})
+(def MODEL {:id "req-9" :action "call" :site "marigold-model" :address "model.marigold.example" :may "Ask the model" :left "5 min" :asked "just now" :by "Stella" :length "standing" :longest "standing"})
+(def LONG {:id "req-10" :action "login" :site "the-very-long-name-of-a-site-nobody-shortened-in-time" :address "a-rather-long-subdomain.of-some.department.marigold.example" :may "Sign in as the agents' account" :left "1 min" :asked "4 min ago" :by "An agent with a rather long name" :length "once" :longest "day"})
+(def APPROVALS [{:id "a1" :action "call" :site "marigold-model" :ends "Until you end it" :used "412 today"}
+                {:id "a2" :action "call" :site "task-board" :ends "29 days left" :days 29 :of 30 :used "3 today"}
+                {:id "a3" :action "login" :site "practice-shop" :ends "2 hours left" :days 2 :of 24 :used "Not used yet"}])
 (def DAYS [["Today" [{:kind :use :what "Used" :site "marigold-model" :by "412 times" :time "14:02"}
                      {:kind :ok :what "Approved" :site "task-board" :by "stella-phone, 30 days" :time "12:39"}
                      {:kind :no :what "Refused" :site "task-board" :by "Delete a task" :time "12:39"}]]
@@ -42,29 +42,29 @@
 
 (def JOURNEY
   [["A request is waiting" "waiting" {"requests" "one"}
-    "You open the vault on your phone. Its own name is at the top; one vault can serve several Isaacs, and each request says which one asked. Each thing waiting is a key tag: who asked and when, how long they want it for, and the time left to answer. The bar at the bottom reaches every page, so you never edit an address."
-    "Are these the right four places: Waiting, Approved, Activity, Devices?"]
+    "You open the vault on your phone. Its own name is at the top: each Isaac has its own vault. Each thing waiting is a key tag: who asked and when, how long they want it for, and the time left to answer. The bar at the bottom reaches every page, so you never edit an address."
+    "Decided: these four places."]
    ["You decide, and for how long" "request" {"asks" "call" "state" "open" "waiting" "1"}
     "What is asked, where it goes, and what it may do. The length the agent asked for is picked; change it here before you approve. Each site has a longest length it allows."
-    "Micah, 2027-01-01: add one year. Done."]
+    "Decided: these five lengths."]
    ["A model provider" "request" {"asks" "model" "state" "open" "waiting" "1"}
     "The same page for a provider. \"Until I end it\" is already picked, so you approve once and it keeps working."
-    "Should the usual length for each site be picked for you like this?"]
+    "Decided: the length asked for is picked."]
    ["Approved" "request" {"asks" "call" "state" "approved" "waiting" "3"}
     "After your passkey. If more is waiting, the button goes to the next one."
-    "Go to the next by button, or jump there by itself?"]
+    "Planned: by button."]
    ["What agents can use now" "approved" {"approvals" "some" "waiting" "0"}
     "Every approval in force, how long it has left, and how much it was used. Today there is no such page."
     "Is anything missing that you would want to see here?"]
    ["Taking one back" "ending" {"which" "a2"}
     "End asks once more, in place. Ending stops the agents at once, and cuts an answer that is still coming."
-    "Should ending need your passkey, or is this enough?"]
+    "Planned: no passkey to end."]
    ["What happened" "activity" {"days" "two"}
     "Approvals, uses and refusals by day. Many uses of one site are one line with a number."
     "Is this enough detail?"]
    ["Your devices" "devices" {"devices" "two"}
     "The devices that can approve. Today adding or removing one needs a command on the vault's computer, and there can be only two."
-    "May a device you already have add another one from here, without that command?"]])
+    "Decided: a device you already have can add another."]])
 
 ;; ---- viewer: looks unlike the product -------------------------------------------------------
 (defn- query [s] (into {} (for [p (str/split (or s "") #"&") :when (seq p)] (let [[k v] (str/split p #"=" 2)] [k (or v "")]))))

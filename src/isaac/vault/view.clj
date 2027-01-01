@@ -104,10 +104,10 @@
     (if (empty? requests)
       (empty-state :check "Nothing needs you")
       [:ul {:class "tags"}
-       (for [{:keys [id left asked by isaac length] :as r} requests]
+       (for [{:keys [id left asked by length] :as r} requests]
          [:li [:a {:class "tag open" :href (str "/approval/" id)}
                (tag-head r)
-               [:p {:class "asked"} by " on " isaac " asked " asked]
+               [:p {:class "asked"} by " asked " asked]
                [:p {:class "terms"} [:span (get (into {} LENGTHS) length)]
                 [:span {:class "left"} (icon :waiting) left " left"]]]])])))
 
@@ -117,7 +117,7 @@
    :denied    [:cross "Denied"]})
 
 (defn request-page [{:keys [vault request state waiting]}]
-  (let [{:keys [address may left until asked by isaac]} request
+  (let [{:keys [address may left until asked by]} request
         open? (contains? #{:open :cancelled :busy} state)]
     (document {:vault vault :tab :waiting :title "Request" :waiting waiting}
       [:a {:class "back" :href "/"} (icon :back) "Waiting"]
@@ -126,7 +126,7 @@
        (if (= :approved state)
          [:div {:class "done" :role "status"} [:span {:class "seal"} (icon :check)] [:p {:class "big"} "Approved"] [:p until]]
          [:div
-          (facts [["Asked by" (str by " on " isaac)] ["When" (if open? (str asked ", " left " left") asked)] ["Goes to" address] ["May" may]])
+          (facts [["Asked by" by] ["When" (if open? (str asked ", " left " left") asked)] ["Goes to" address] ["May" may]])
           (when open? (lengths request))])
        (when-let [[k text] (NOTICE state)] [:p {:class (str "notice " (name state)) :role "status"} (icon k) text])
        (when open?
@@ -145,9 +145,9 @@
     (if (empty? approvals)
       (empty-state :approved "No agent can use anything")
       [:ul {:class "tags"}
-       (for [{:keys [id ends days of used isaac] :as a} approvals]
+       (for [{:keys [id ends days of used] :as a} approvals]
          [:li {:class "tag"}
-          [:div {:class "row"} (tag-head (assoc a :detail (str (KIND (:action a)) " · " isaac)))
+          [:div {:class "row"} (tag-head a)
            (when (not= id ending)
              [:button {:type "button" :class "deny small" :aria-label (str "End approval for " (:site a))} "End"])]
           [:div {:class "life"}
