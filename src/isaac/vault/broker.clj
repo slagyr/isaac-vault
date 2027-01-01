@@ -28,7 +28,7 @@
 (def MAX_CONCURRENT_CALLS 4)
 
 (defrecord Broker [conn lock requests limits recent origin-refusals clock verifier policy mac-key vault executor
-                   issue-handle! witness! enrollment sessions call-recent call-slots call-transport secret-cache browser-uses]
+                   issue-handle! witness! enrollment sessions call-recent call-slots call-transport secret-cache browser-uses stream-uses]
   Closeable
   (close [_]
     (locking lock
@@ -72,7 +72,7 @@
                   (enrollment/open conn approval-origin enrollment #(.toEpochMilli ^Instant (clock)) witness!
                                    (fn [tx id count] (grants/advance-counter! tx mac-key id count))))
                 (session/open executor) (atom {}) (Semaphore. MAX_CONCURRENT_CALLS) call-transport
-                (cache/open #(.toEpochMilli ^Instant (clock))) (atom {}))
+                (cache/open #(.toEpochMilli ^Instant (clock))) (atom {}) (atom {}))
       (catch Exception e (.close conn) (throw e)))))
 
 (defn- current-verifier [{:keys [conn verifier enrollment]}]
@@ -331,7 +331,7 @@
                      (let [row (get @requests id)]
                        (when (and (:terminal-call row) (< now (:expires row)))
                          (swap! requests update id dissoc :terminal-call)
-                         true))
+                         {:expires-at (:expires row)}))
                      (transaction! broker #(grants/claim-call! % mac-key (current-verifier broker) intent now id)))]
       (when (and claimed? (or terminal? (= :per-use (get-in intent [:policy :tier]))))
         (refresh-retention! broker (get-in intent [:policy :ref])))
@@ -345,14 +345,19 @@
                                            :code code}))
     (catch Exception _ (.println System/err (json/write-json {:event "call/audit-failed"})))))
 
+(defn- resolve-call-key! [broker ref id]
+  (let [deadline (+ (System/nanoTime) (* 1000000 onepassword/TIMEOUT_MS))]
+    (try (resolve-secret! broker ref [:key] {:id id :clock (:clock broker)
+                                              :remaining #(quot (- deadline (System/nanoTime)) 1000000)})
+         (catch Exception _ nil))))
+
+(defn- key-value? [key]
+  (and (string? key) (re-matches #"[!-~](?:[ -~]*[!-~])?" key)))
+
 (defn- send-call! [{:keys [secret-cache call-transport] :as broker} {:keys [policy params] :as intent} call grant]
-  (let [deadline (+ (System/nanoTime) (* 1000000 onepassword/TIMEOUT_MS))
-        {:keys [values tickets]} (try (resolve-secret! broker (:ref policy) [:key]
-                                                     {:id (:id grant) :clock (:clock broker)
-                                                      :remaining #(quot (- deadline (System/nanoTime)) 1000000)})
-                                      (catch Exception _ nil))
+  (let [{:keys [values tickets]} (resolve-call-key! broker (:ref policy) (:id grant))
         key (:key values)]
-    (if-not (and key (re-matches #"[!-~](?:[ -~]*[!-~])?" key))
+    (if-not (key-value? key)
       {:error "call key unavailable"}
       (let [state (atom {})
             transport (merge policy (select-keys call-transport [:ssl :timeout-ms])
@@ -376,6 +381,37 @@
                     {:keys [grant reply]} (reserve-call! broker intent)]
                 (or reply (send-call! broker intent prepared grant)))
               (finally (.release call-slots))))))
+
+(defn prepare-stream! [{:keys [policy secret-cache] :as broker} site target]
+  (let [settings (get policy ["call" site])]
+    (if-not (and (:allowed-calls settings) (not (:error target)) (call/allowed? settings target))
+      {:reply {:error "call not allowed"}}
+      (let [intent {:action "call" :params {:site site} :policy settings}
+            {:keys [grant reply]} (reserve-call! broker intent)]
+        (if reply {:reply reply}
+            (let [field [(:ref settings) :key]
+                  {:keys [values tickets]} (resolve-call-key! broker (first field) (:id grant))
+                  key (:key values)]
+              (if-not (key-value? key) {:reply {:error "call key unavailable"}}
+                      {:intent intent :grant grant :key key :generation (get tickets field)
+                       :key-live? #(cache/live-ticket? secret-cache field (get tickets field))
+                       :discard-key! #(cache/discard! secret-cache tickets)})))))))
+
+(defn claim-stream! [{:keys [lock stream-uses] :as broker} intent grant stop! expired-at]
+  (locking lock
+    (when-let [authorization (claim-call! broker intent grant)]
+      (vreset! expired-at (:expires-at authorization))
+      (swap! stream-uses assoc stop! {:authorization authorization})
+      true)))
+
+(defn finish-stream! [{:keys [stream-uses]} stop!] (swap! stream-uses dissoc stop!))
+
+(defn audit-stream! [broker {:keys [site method path code bytes pass]} redact]
+  (try
+    (transaction! broker #(store/audit! % {:event :call/streamed :time (str ((:clock broker)))
+                                           :site (redact site) :method (redact method) :path (redact path)
+                                           :code code :bytes bytes :pass (redact pass)}))
+    (catch Exception _ (.println System/err (json/write-json {:event "call/audit-failed"})))))
 
 (defn- refuse! [tx id reason]
   (store/audit! tx {:event :request/refused :id id :reason reason})
@@ -474,10 +510,11 @@
             "denied")
         "refused"))))
 
-(defn- revoke! [{:keys [lock secret-cache] :as broker} revoke!]
+(defn- revoke! [{:keys [lock secret-cache stream-uses] :as broker} revoke!]
   (locking lock
     (when (revoke!)
       (doseq [ref (cache/aliases secret-cache)] (refresh-retention! broker ref))
+      (doseq [[stop! row] @stream-uses :when (not (authorization-active? broker row))] (stop!))
       true)))
 
 (defn revoke-grant! [{:keys [mac-key] :as broker} id]

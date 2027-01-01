@@ -87,7 +87,8 @@
 (defn claim-call! [tx key verifier {:keys [policy] :as intent} now id]
   (when-let [row (eligible tx key verifier intent now
                            (store/query tx ["SELECT * FROM grants WHERE id = ? AND state = 'active'" id]))]
-    (if (= :per-use (:tier policy)) (change-state! tx key row "spent") true)))
+    (when (or (not= :per-use (:tier policy)) (change-state! tx key row "spent"))
+      (:authorization row))))
 
 (defn revoke! [tx key id]
   (when-let [row (first (store/query tx ["SELECT * FROM grants WHERE id = ? AND state IN ('active','spent')" id]))]
