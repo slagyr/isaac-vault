@@ -193,8 +193,8 @@
                   {:keys [id policy authorized-at action] :as request}]
   (let [tickets (atom {})
         row (cond-> (assoc request :secret-tickets tickets)
-              ;; The request deadline limits claiming a per-use approval, not the claimed sign-in.
-              (and (= "login" action) (= :per-use (:tier policy)) (get-in request [:authorization :credential]))
+              ;; The request deadline limits claiming a per-use approval, not the claimed browser use.
+              (and (= :per-use (:tier policy)) (get-in request [:authorization :credential]))
               (assoc-in [:authorization :expires-at] (+ authorized-at session/LIFETIME_MS)))
         published? (volatile! false)
         ended! #(end-browser-use! broker row (not= :finished %))
