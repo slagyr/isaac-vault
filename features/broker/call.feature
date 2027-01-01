@@ -24,7 +24,6 @@ Feature: Calls — the vault adds the key, the agent never holds it
     And approver key "stella-phone" is registered
     And the broker is running
 
-  @wip
   Scenario: without an approval nothing is sent, and a person is asked
     When the agent calls "tasks":
       | method | path            | body              |
@@ -34,7 +33,6 @@ Feature: Calls — the vault adds the key, the agent never holds it
       | status | pending |
     And practice API "https://tasks.marigold.example" received 0 calls
 
-  @wip
   Scenario: once approved, the vault adds the key and returns the answer
     Given the agent requested:
       | action | call  |
@@ -48,7 +46,6 @@ Feature: Calls — the vault adds the key, the agent never holds it
       | body | {"id":7,"status":"done"}   |
     And no agent response contains "marmalade-hunter2"
 
-  @wip
   Scenario: a call outside the site's list is refused and not sent
     Given the agent requested:
       | action | call  |
@@ -61,7 +58,6 @@ Feature: Calls — the vault adds the key, the agent never holds it
       | error | call not allowed |
     And practice API "https://tasks.marigold.example" received 0 calls
 
-  @wip
   Scenario: the key does not follow a redirect to another address
     Given practice API "https://tasks.marigold.example" redirects to "https://elsewhere.example"
     And the agent requested:
@@ -75,7 +71,6 @@ Feature: Calls — the vault adds the key, the agent never holds it
       | code | 302 |
     And practice API "https://elsewhere.example" received 0 calls
 
-  @wip
   Scenario: an answer that repeats the key comes back without it
     Given practice API "https://tasks.marigold.example" repeats the key in its answer
     And the agent requested:
@@ -87,7 +82,6 @@ Feature: Calls — the vault adds the key, the agent never holds it
       | PATCH  | /api/tasks?id=7 | {"status":"done"} |
     Then no agent response contains "marmalade-hunter2"
 
-  @wip
   Scenario: when the approval ends, calls stop until a person approves again
     Given the agent requested:
       | action | call  |
