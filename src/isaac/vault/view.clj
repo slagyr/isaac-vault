@@ -56,7 +56,7 @@
        (when (and (= k :waiting) (pos? waiting)) [:span {:class "count"} waiting])]
       label])])
 
-(defn document [{:keys [tab title waiting]} & body]
+(defn document [{:keys [vault tab title waiting]} & body]
   (str "<!doctype html>"
        (render
          [:html {:lang "en"}
@@ -64,10 +64,10 @@
            [:meta {:charset "utf-8"}]
            [:meta {:name "viewport" :content "width=device-width, initial-scale=1, viewport-fit=cover"}]
            [:meta {:name "color-scheme" :content "light dark"}]
-           [:title (str title " · Isaac Vault")]
+           [:title (str title " · " vault " vault")]
            [:link {:rel "stylesheet" :href "/vault.css"}]]
           [:body
-           [:header {:class "top"} [:a {:class "brand" :href "/"} [:span {:class "mark"} (icon :approved)] "Isaac Vault"]
+           [:header {:class "top"} [:a {:class "brand" :href "/"} [:span {:class "mark"} (icon :approved)] (str vault " vault")]
             (tabs tab (or waiting 0))]
            [:main body]]])))
 
@@ -98,16 +98,16 @@
 
 ;; ---- pages ----------------------------------------------------------------------------------
 
-(defn waiting-page [{:keys [requests]}]
-  (document {:tab :waiting :title "Waiting" :waiting (count requests)}
+(defn waiting-page [{:keys [vault requests]}]
+  (document {:vault vault :tab :waiting :title "Waiting" :waiting (count requests)}
     [:h1 "Waiting"]
     (if (empty? requests)
       (empty-state :check "Nothing needs you")
       [:ul {:class "tags"}
-       (for [{:keys [id left asked by length] :as r} requests]
+       (for [{:keys [id left asked by isaac length] :as r} requests]
          [:li [:a {:class "tag open" :href (str "/approval/" id)}
                (tag-head r)
-               [:p {:class "asked"} by " asked " asked]
+               [:p {:class "asked"} by " on " isaac " asked " asked]
                [:p {:class "terms"} [:span (get (into {} LENGTHS) length)]
                 [:span {:class "left"} (icon :waiting) left " left"]]]])])))
 
@@ -116,17 +116,17 @@
    :expired   [:waiting "Too late. The agent has to ask again."]
    :denied    [:cross "Denied"]})
 
-(defn request-page [{:keys [request state waiting]}]
-  (let [{:keys [address may left until asked by]} request
+(defn request-page [{:keys [vault request state waiting]}]
+  (let [{:keys [address may left until asked by isaac]} request
         open? (contains? #{:open :cancelled :busy} state)]
-    (document {:tab :waiting :title "Request" :waiting waiting}
+    (document {:vault vault :tab :waiting :title "Request" :waiting waiting}
       [:a {:class "back" :href "/"} (icon :back) "Waiting"]
       [:form {:class (str "tag request " (name state)) :method "post"}
        (tag-head request)
        (if (= :approved state)
          [:div {:class "done" :role "status"} [:span {:class "seal"} (icon :check)] [:p {:class "big"} "Approved"] [:p until]]
          [:div
-          (facts [["Asked by" (str by ", " asked)] ["Goes to" address] ["May" may] (when open? ["Time left" left])])
+          (facts [["Asked by" (str by " on " isaac)] ["Asked" asked] ["Goes to" address] ["May" may] (when open? ["Time left" left])])
           (when open? (lengths request))])
        (when-let [[k text] (NOTICE state)] [:p {:class (str "notice " (name state)) :role "status"} (icon k) text])
        (when open?
@@ -139,15 +139,15 @@
             [:a {:class "button" :href "/"} (str "Next (" waiting ")")]
             [:a {:class "button quiet" :href (if (= :approved state) "/approved" "/")} (if (= :approved state) "See approvals" "Done")])])])))
 
-(defn approved-page [{:keys [approvals waiting ending]}]
-  (document {:tab :approved :title "Approved" :waiting waiting}
+(defn approved-page [{:keys [vault approvals waiting ending]}]
+  (document {:vault vault :tab :approved :title "Approved" :waiting waiting}
     [:h1 "Approved"]
     (if (empty? approvals)
       (empty-state :approved "No agent can use anything")
       [:ul {:class "tags"}
-       (for [{:keys [id ends days of used] :as a} approvals]
+       (for [{:keys [id ends days of used isaac] :as a} approvals]
          [:li {:class "tag"}
-          [:div {:class "row"} (tag-head a)
+          [:div {:class "row"} (tag-head (assoc a :detail (str (KIND (:action a)) " · " isaac)))
            (when (not= id ending)
              [:button {:type "button" :class "deny small" :aria-label (str "End approval for " (:site a))} "End"])]
           [:div {:class "life"}
@@ -157,8 +157,8 @@
             [:div {:class "confirm" :role "group" :aria-label "End this approval?"}
              [:button {:type "button" :class "end"} "End it"] [:button {:type "button" :class "deny"} "Keep"]])])])))
 
-(defn activity-page [{:keys [days waiting]}]
-  (document {:tab :activity :title "Activity" :waiting waiting}
+(defn activity-page [{:keys [vault days waiting]}]
+  (document {:vault vault :tab :activity :title "Activity" :waiting waiting}
     [:h1 "Activity"]
     (if (empty? days)
       (empty-state :activity "Nothing has happened yet")
@@ -169,8 +169,8 @@
             [:li {:class (name kind)} [:span {:class "dot"} (icon (case kind :ok :check :no :cross :use :call :login :login))]
              [:p [:b what] " " site (when by [:span {:class "by"} by])] [:time time]])]]))))
 
-(defn devices-page [{:keys [devices waiting]}]
-  (document {:tab :devices :title "Devices" :waiting waiting}
+(defn devices-page [{:keys [vault devices waiting]}]
+  (document {:vault vault :tab :devices :title "Devices" :waiting waiting}
     [:h1 "Devices"]
     [:ul {:class "tags"}
      (for [{:keys [label kind added used this?]} devices]

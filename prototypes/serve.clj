@@ -4,13 +4,13 @@
   (:require [clojure.string :as str] [isaac.vault.view :as view] [org.httpkit.server :as http]))
 
 ;; ---- mock data ------------------------------------------------------------------------------
-(def TASKS {:id "req-7" :action "call" :site "task-board" :address "tasks.marigold.example" :may "Change a task" :left "4 min" :asked "1 min ago" :by "Scrapper" :length "month" :longest "standing"})
-(def SHOP {:id "req-8" :action "login" :site "practice-shop" :address "shop.marigold.example" :may "Sign in as the agents' account" :left "2 min" :asked "3 min ago" :by "Stella" :length "once" :longest "month"})
-(def MODEL {:id "req-9" :action "call" :site "marigold-model" :address "model.marigold.example" :may "Ask the model" :left "5 min" :asked "just now" :by "Stella" :length "standing" :longest "standing"})
-(def LONG {:id "req-10" :action "login" :site "the-very-long-name-of-a-site-nobody-shortened-in-time" :address "a-rather-long-subdomain.of-some.department.marigold.example" :may "Sign in as the agents' account" :left "1 min" :asked "4 min ago" :by "An agent with a rather long name" :length "once" :longest "day"})
-(def APPROVALS [{:id "a1" :action "call" :site "marigold-model" :ends "Until you end it" :used "412 today"}
-                {:id "a2" :action "call" :site "task-board" :ends "29 days left" :days 29 :of 30 :used "3 today"}
-                {:id "a3" :action "login" :site "practice-shop" :ends "2 hours left" :days 2 :of 24 :used "Not used yet"}])
+(def TASKS {:id "req-7" :action "call" :site "task-board" :address "tasks.marigold.example" :may "Change a task" :left "4 min" :asked "1 min ago" :by "Scrapper" :isaac "Marigold" :length "month" :longest "standing"})
+(def SHOP {:id "req-8" :action "login" :site "practice-shop" :address "shop.marigold.example" :may "Sign in as the agents' account" :left "2 min" :asked "3 min ago" :by "Stella" :isaac "Longwave" :length "once" :longest "month"})
+(def MODEL {:id "req-9" :action "call" :site "marigold-model" :address "model.marigold.example" :may "Ask the model" :left "5 min" :asked "just now" :by "Stella" :isaac "Longwave" :length "standing" :longest "standing"})
+(def LONG {:id "req-10" :action "login" :site "the-very-long-name-of-a-site-nobody-shortened-in-time" :address "a-rather-long-subdomain.of-some.department.marigold.example" :may "Sign in as the agents' account" :left "1 min" :asked "4 min ago" :by "An agent with a rather long name" :isaac "Marigold" :length "once" :longest "day"})
+(def APPROVALS [{:id "a1" :action "call" :site "marigold-model" :ends "Until you end it" :used "412 today" :isaac "Longwave"}
+                {:id "a2" :action "call" :site "task-board" :ends "29 days left" :days 29 :of 30 :used "3 today" :isaac "Marigold"}
+                {:id "a3" :action "login" :site "practice-shop" :ends "2 hours left" :isaac "Longwave" :days 2 :of 24 :used "Not used yet"}])
 (def DAYS [["Today" [{:kind :use :what "Used" :site "marigold-model" :by "412 times" :time "14:02"}
                      {:kind :ok :what "Approved" :site "task-board" :by "stella-phone, 30 days" :time "12:39"}
                      {:kind :no :what "Refused" :site "task-board" :by "Delete a task" :time "12:39"}]]
@@ -22,27 +22,27 @@
 ;; page -> [[switch [[value label] …]] …], render
 (def PAGES
   {"waiting" {:title "Waiting" :switches [["requests" [["one" "One"] ["several" "Three"] ["long" "A very long name"] ["none" "None"]]]]
-              :draw (fn [{:strs [requests]}] (view/waiting-page {:requests ({"one" [TASKS] "several" [TASKS SHOP MODEL] "long" [LONG] "none" []} requests)}))}
+              :draw (fn [{:strs [requests]}] (view/waiting-page {:vault "Marigold" :requests ({"one" [TASKS] "several" [TASKS SHOP MODEL] "long" [LONG] "none" []} requests)}))}
    "request" {:title "Request" :switches [["asks" [["call" "To use a key"] ["login" "To sign in"] ["model" "For a model"] ["long" "A very long name"]]]
                                           ["state" [["open" "Open"] ["busy" "Passkey showing"] ["cancelled" "Passkey cancelled"] ["approved" "Approved"] ["denied" "Denied"] ["expired" "Too late"]]]
                                           ["waiting" [["1" "No others"] ["3" "Two more waiting"]]]]
               :draw (fn [{:strs [asks state waiting]}]
                       (let [r ({"call" TASKS "login" SHOP "model" MODEL "long" LONG} asks) open? (#{"open" "busy" "cancelled"} state)]
-                        (view/request-page {:request (assoc r :until ({"once" "This once" "day" "For 1 day" "month" "Until Jan 31" "year" "Until Jan 1, 2028" "standing" "Until you end it"} (:length r)))
+                        (view/request-page {:vault "Marigold" :request (assoc r :until ({"once" "This once" "day" "For 1 day" "month" "Until Jan 31" "year" "Until Jan 1, 2028" "standing" "Until you end it"} (:length r)))
                                             :state (keyword state) :waiting (- (parse-long waiting) (if open? 0 1))})))}
    "approved" {:title "Approved" :switches [["approvals" [["some" "Three"] ["none" "None"]]] ["waiting" [["0" "Nothing waiting"] ["2" "Two waiting"]]]]
-               :draw (fn [{:strs [approvals waiting]}] (view/approved-page {:approvals (if (= "some" approvals) APPROVALS []) :waiting (parse-long waiting)}))}
+               :draw (fn [{:strs [approvals waiting]}] (view/approved-page {:vault "Marigold" :approvals (if (= "some" approvals) APPROVALS []) :waiting (parse-long waiting)}))}
    "ending" {:title "End an approval" :switches [["which" [["a2" "Thirty days"] ["a1" "Until ended"]]]]
-             :draw (fn [{:strs [which]}] (view/approved-page {:approvals APPROVALS :waiting 0 :ending which}))}
+             :draw (fn [{:strs [which]}] (view/approved-page {:vault "Marigold" :approvals APPROVALS :waiting 0 :ending which}))}
    "activity" {:title "Activity" :switches [["days" [["two" "Two days"] ["none" "Nothing yet"]]]]
-               :draw (fn [{:strs [days]}] (view/activity-page {:days (if (= "two" days) DAYS []) :waiting 0}))}
+               :draw (fn [{:strs [days]}] (view/activity-page {:vault "Marigold" :days (if (= "two" days) DAYS []) :waiting 0}))}
    "devices" {:title "Devices" :switches [["devices" [["two" "Phone and Mac"] ["one" "Only one"]]]]
-              :draw (fn [{:strs [devices]}] (view/devices-page {:devices (if (= "two" devices) [PHONE MAC] [MAC]) :waiting 0}))}})
+              :draw (fn [{:strs [devices]}] (view/devices-page {:vault "Marigold" :devices (if (= "two" devices) [PHONE MAC] [MAC]) :waiting 0}))}})
 (def ORDER ["waiting" "request" "approved" "ending" "activity" "devices"])
 
 (def JOURNEY
   [["A request is waiting" "waiting" {"requests" "one"}
-    "You open the vault on your phone. Each thing waiting is a key tag: who asked and when, how long they want it for, and the time left to answer. The bar at the bottom reaches every page, so you never edit an address."
+    "You open the vault on your phone. Its own name is at the top; one vault can serve several Isaacs, and each request says which one asked. Each thing waiting is a key tag: who asked and when, how long they want it for, and the time left to answer. The bar at the bottom reaches every page, so you never edit an address."
     "Are these the right four places: Waiting, Approved, Activity, Devices?"]
    ["You decide, and for how long" "request" {"asks" "call" "state" "open" "waiting" "1"}
     "What is asked, where it goes, and what it may do. The length the agent asked for is picked; change it here before you approve. Each site has a longest length it allows."
