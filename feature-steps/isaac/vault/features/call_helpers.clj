@@ -1,7 +1,15 @@
 (ns isaac.vault.features.call-helpers
   (:require [gherclj.core :as g]
             [isaac.vault.features.helpers :as helpers]
-            [isaac.vault.https-fixture :as https]))
+            [isaac.vault.https-fixture :as https]
+            [isaac.vault.integrity :as integrity]))
+
+(defn- send-pieces! [exchange [first later release]]
+  (.sendResponseHeaders exchange 200 0)
+  (with-open [out (.getResponseBody exchange)]
+    (.write out (integrity/utf8 first))
+    (.flush out)
+    (when (deref release 10000 nil) (.write out (integrity/utf8 later)))))
 
 (defn- start-api! [label settings]
   (let [requests (atom 0)
@@ -9,11 +17,12 @@
         service (https/start!
                   (fn [exchange]
                     (swap! requests inc)
-                    (let [{:keys [key redirect echo?]} @behavior
+                    (let [{:keys [key redirect echo? pieces]} @behavior
                           value (.getFirst (.getRequestHeaders exchange) (:header settings))]
                       (cond
                         (not= key value) (https/send! exchange 401 {} "unauthorized")
                         redirect (https/send! exchange 302 {"Location" redirect} "moved")
+                        pieces (send-pieces! exchange pieces)
                         echo? (https/send! exchange 200 {"Content-Type" "text/plain"} value)
                         :else (https/send! exchange 200 {"Content-Type" "application/json"}
                                            (if (= "{\"status\":\"done\"}" (slurp (.getRequestBody exchange)))

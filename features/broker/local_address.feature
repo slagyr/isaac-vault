@@ -26,7 +26,6 @@ Feature: Local address — a program streams through the vault without the key
     And approver key "stella-phone" is registered
     And the broker is running
 
-  @wip
   Scenario: an answer arrives piece by piece
     Given the agent requested:
       | action | call  |
@@ -39,7 +38,6 @@ Feature: Local address — a program streams through the vault without the key
       | code | 200              |
       | body | Once upon a time |
 
-  @wip
   Scenario: without an approval nothing is sent, and a person is asked
     When a program sends "POST" "/model/v1/chat" with pass "teaspoon"
     Then the program's finished answer is:
@@ -47,7 +45,6 @@ Feature: Local address — a program streams through the vault without the key
       | body | {"error":"approval needed","id":"req-1"} |
     And practice API "https://model.marigold.example" received 0 calls
 
-  @wip
   Scenario: a program without the local pass is turned away
     Given the agent requested:
       | action | call  |
@@ -58,7 +55,6 @@ Feature: Local address — a program streams through the vault without the key
       | code | 401 |
     And practice API "https://model.marigold.example" received 0 calls
 
-  @wip
   Scenario: a call outside the site's list is refused and not sent
     Given the agent requested:
       | action | call  |
@@ -70,7 +66,6 @@ Feature: Local address — a program streams through the vault without the key
       | body | {"error":"call not allowed"} |
     And practice API "https://model.marigold.example" received 0 calls
 
-  @wip
   Scenario: ending the approval cuts an answer that is still coming
     Given the agent requested:
       | action | call  |
@@ -82,7 +77,6 @@ Feature: Local address — a program streams through the vault without the key
     And the grant for "req-1" is revoked
     Then the program's answer is cut off after "Once upon"
 
-  @wip
   Scenario: the key is blanked even when it arrives in two pieces
     Given the agent requested:
       | action | call  |

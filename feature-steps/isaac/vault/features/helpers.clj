@@ -95,6 +95,7 @@
                           :executor (if real? (browser-fixture/executor working) (browser redirects fills))
                           :issue-handle! #(str "s-" (swap! seqno inc))}
                          (when calls? {:call-transport calls?})
+                         (when-let [local (g/get :local-address)] {:local-address local})
                          (when (or real? calls?) {:socket-path (str (.resolve working "a.sock"))
                                       :client-port 0 :agent-user (System/getProperty "user.name")})))))
   (let [opts (g/get :options)]
