@@ -89,7 +89,7 @@
 (defn- page-view [page q]
   (let [state (chosen page q)]
     (shell (:title (PAGES page))
-      [:section {:class "switches"} [:h1 (:title (PAGES page)) [:small " Proposal, asked for by Micah 2027-01-01"]]
+      [:section {:class "switches"} [:h1 (:title (PAGES page)) [:small " Proposal, 2027-01-01"]]
        (for [[s options] (:switches (PAGES page))]
          [:div [:b s] (for [[v label] options] [:a {:href (str "/page/" page "?" (qs (assoc state s v))) :aria-current (when (= v (state s)) "true")} label])])]
       (frames (bare page state)))))
