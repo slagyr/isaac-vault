@@ -80,7 +80,7 @@
    [:span {:class "kind"} (icon (keyword action))]
    [:div [:p {:class "site"} site] [:p {:class "detail"} (or detail (KIND action))]]])
 
-(def LENGTHS [["once" "Once"] ["day" "1 day"] ["month" "30 days"] ["standing" "Until I end it"]])
+(def LENGTHS [["once" "Once"] ["day" "1 day"] ["month" "30 days"] ["year" "1 year"] ["standing" "Until I end it"]])
 
 (defn- lengths [{:keys [length longest]}]
   (let [allowed (inc (.indexOf ^java.util.List (mapv first LENGTHS) longest))]
@@ -104,9 +104,12 @@
     (if (empty? requests)
       (empty-state :check "Nothing needs you")
       [:ul {:class "tags"}
-       (for [{:keys [id left] :as r} requests]
+       (for [{:keys [id left asked by length] :as r} requests]
          [:li [:a {:class "tag open" :href (str "/approval/" id)}
-               (tag-head r) [:span {:class "left"} (icon :waiting) left]]])])))
+               (tag-head r)
+               [:p {:class "asked"} by " asked " asked]
+               [:p {:class "terms"} [:span (get (into {} LENGTHS) length)]
+                [:span {:class "left"} (icon :waiting) left " left"]]]])])))
 
 (def ^:private NOTICE
   {:cancelled [:alert "Passkey cancelled. Nothing was approved."]
@@ -114,7 +117,7 @@
    :denied    [:cross "Denied"]})
 
 (defn request-page [{:keys [request state waiting]}]
-  (let [{:keys [address may left until]} request
+  (let [{:keys [address may left until asked by]} request
         open? (contains? #{:open :cancelled :busy} state)]
     (document {:tab :waiting :title "Request" :waiting waiting}
       [:a {:class "back" :href "/"} (icon :back) "Waiting"]
@@ -123,7 +126,7 @@
        (if (= :approved state)
          [:div {:class "done" :role "status"} [:span {:class "seal"} (icon :check)] [:p {:class "big"} "Approved"] [:p until]]
          [:div
-          (facts [["Goes to" address] ["May" may] (when open? ["Answer within" left])])
+          (facts [["Asked by" (str by ", " asked)] ["Goes to" address] ["May" may] (when open? ["Time left" left])])
           (when open? (lengths request))])
        (when-let [[k text] (NOTICE state)] [:p {:class (str "notice " (name state)) :role "status"} (icon k) text])
        (when open?

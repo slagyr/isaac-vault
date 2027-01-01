@@ -4,10 +4,10 @@
   (:require [clojure.string :as str] [isaac.vault.view :as view] [org.httpkit.server :as http]))
 
 ;; ---- mock data ------------------------------------------------------------------------------
-(def TASKS {:id "req-7" :action "call" :site "task-board" :address "tasks.marigold.example" :may "Change a task" :left "4 min" :length "month" :longest "standing"})
-(def SHOP {:id "req-8" :action "login" :site "practice-shop" :address "shop.marigold.example" :may "Sign in as the agents' account" :left "2 min" :length "once" :longest "month"})
-(def MODEL {:id "req-9" :action "call" :site "marigold-model" :address "model.marigold.example" :may "Ask the model" :left "5 min" :length "standing" :longest "standing"})
-(def LONG {:id "req-10" :action "login" :site "the-very-long-name-of-a-site-nobody-shortened-in-time" :address "a-rather-long-subdomain.of-some.department.marigold.example" :may "Sign in as the agents' account" :left "1 min" :length "once" :longest "day"})
+(def TASKS {:id "req-7" :action "call" :site "task-board" :address "tasks.marigold.example" :may "Change a task" :left "4 min" :asked "1 min ago" :by "Scrapper" :length "month" :longest "standing"})
+(def SHOP {:id "req-8" :action "login" :site "practice-shop" :address "shop.marigold.example" :may "Sign in as the agents' account" :left "2 min" :asked "3 min ago" :by "Stella" :length "once" :longest "month"})
+(def MODEL {:id "req-9" :action "call" :site "marigold-model" :address "model.marigold.example" :may "Ask the model" :left "5 min" :asked "just now" :by "Stella" :length "standing" :longest "standing"})
+(def LONG {:id "req-10" :action "login" :site "the-very-long-name-of-a-site-nobody-shortened-in-time" :address "a-rather-long-subdomain.of-some.department.marigold.example" :may "Sign in as the agents' account" :left "1 min" :asked "4 min ago" :by "An agent with a rather long name" :length "once" :longest "day"})
 (def APPROVALS [{:id "a1" :action "call" :site "marigold-model" :ends "Until you end it" :used "412 today"}
                 {:id "a2" :action "call" :site "task-board" :ends "29 days left" :days 29 :of 30 :used "3 today"}
                 {:id "a3" :action "login" :site "practice-shop" :ends "2 hours left" :days 2 :of 24 :used "Not used yet"}])
@@ -28,7 +28,7 @@
                                           ["waiting" [["1" "No others"] ["3" "Two more waiting"]]]]
               :draw (fn [{:strs [asks state waiting]}]
                       (let [r ({"call" TASKS "login" SHOP "model" MODEL "long" LONG} asks) open? (#{"open" "busy" "cancelled"} state)]
-                        (view/request-page {:request (assoc r :until ({"once" "This once" "day" "For 1 day" "month" "Until Jan 31" "standing" "Until you end it"} (:length r)))
+                        (view/request-page {:request (assoc r :until ({"once" "This once" "day" "For 1 day" "month" "Until Jan 31" "year" "Until Jan 1, 2028" "standing" "Until you end it"} (:length r)))
                                             :state (keyword state) :waiting (- (parse-long waiting) (if open? 0 1))})))}
    "approved" {:title "Approved" :switches [["approvals" [["some" "Three"] ["none" "None"]]] ["waiting" [["0" "Nothing waiting"] ["2" "Two waiting"]]]]
                :draw (fn [{:strs [approvals waiting]}] (view/approved-page {:approvals (if (= "some" approvals) APPROVALS []) :waiting (parse-long waiting)}))}
@@ -42,11 +42,11 @@
 
 (def JOURNEY
   [["A request is waiting" "waiting" {"requests" "one"}
-    "You open the vault on your phone. Each thing waiting is a key tag, with the time left to answer. The bar at the bottom reaches every page, so you never edit an address."
+    "You open the vault on your phone. Each thing waiting is a key tag: who asked and when, how long they want it for, and the time left to answer. The bar at the bottom reaches every page, so you never edit an address."
     "Are these the right four places: Waiting, Approved, Activity, Devices?"]
    ["You decide, and for how long" "request" {"asks" "call" "state" "open" "waiting" "1"}
-    "What is asked, where it goes, and what it may do. You pick the length here; today it is fixed in the settings. Each site has a longest length it allows."
-    "Are these the right four lengths: Once, 1 day, 30 days, Until I end it?"]
+    "What is asked, where it goes, and what it may do. The length the agent asked for is picked; change it here before you approve. Each site has a longest length it allows."
+    "Micah, 2027-01-01: add one year. Done."]
    ["A model provider" "request" {"asks" "model" "state" "open" "waiting" "1"}
     "The same page for a provider. \"Until I end it\" is already picked, so you approve once and it keeps working."
     "Should the usual length for each site be picked for you like this?"]
