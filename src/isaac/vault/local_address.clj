@@ -56,10 +56,14 @@
     (wire/reject! 403 "call not allowed")))
 
 (defn- forwarded [policy headers pass]
-  (into {} (keep (fn [name]
-                   (let [values (get headers (str/lower-case name))]
-                     (when (and (seq values) (not-any? #(str/includes? % pass) values)) [name values]))))
-        (concat ["Content-Type" "Accept"] (:forward-headers policy))))
+  (let [connection-fields (wire/connection-fields headers)]
+    (into {} (keep (fn [name]
+                     (let [field (str/lower-case name)
+                           values (get headers field)]
+                       (when (and (not (connection-fields field)) (seq values)
+                                  (not-any? #(str/includes? % pass) values))
+                         [name values]))))
+          (concat ["Content-Type" "Accept"] (:forward-headers policy)))))
 
 (defn- close! [^Closeable value]
   (try (.close value) (catch Exception _ nil)))
@@ -189,6 +193,8 @@
           (if (too-many-failures? failures) (wire/reject! 429 "rate limited") (wire/reject! 401 "wrong pass")))
         (vswap! audit assoc :pass name :pass-value pass)
         (verify-head! port headers)
+        (when (some (wire/connection-fields headers) ["host" "authorization" (some-> (:header policy) str/lower-case)])
+          (wire/reject! 403 "call not allowed"))
         (let [length (wire/body-length headers maximum)
               target (call/prepare-target method rest)]
           (when-not (and (:allowed-calls policy) (not (:error target)) (call/allowed? policy target))

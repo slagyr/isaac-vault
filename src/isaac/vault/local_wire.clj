@@ -34,12 +34,15 @@
                          (recur (update headers (str/lower-case name) (fnil conj []) (str/trim value)) (inc n))))))]
     {:request request :headers fields}))
 
+(defn connection-fields [headers]
+  (into #{} (map (comp str/lower-case str/trim)) (mapcat #(str/split % #"," -1) (get headers "connection"))))
+
 (defn body-length [headers maximum]
   (let [length (get headers "content-length")
         transfer (get headers "transfer-encoding")
         encodings (get headers "content-encoding")]
     (when (or (contains? headers "expect") (contains? headers "upgrade")
-              (some #(re-find #"(?i)(?:^|,)[ \t]*upgrade[ \t]*(?:,|$)" %) (get headers "connection"))
+              (contains? (connection-fields headers) "upgrade")
               (and encodings (not= ["identity"] (mapv str/lower-case encodings)))
               (and transfer (or length (not= ["chunked"] (mapv str/lower-case transfer))))
               (and length (not (and (= 1 (count length)) (re-matches #"[0-9]{1,10}" (first length))))))

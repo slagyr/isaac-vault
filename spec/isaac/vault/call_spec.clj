@@ -38,8 +38,14 @@
       (should (sut/policy? valid))
       (doseq [bad [{:pin "http://orchard.example"} {:pin "https://orchard.example/path"}
                    {:header "Host"} {:header "content-length"} {:header "proxy-authorization"}
-                   {:header "content-type"} {:header "X-Bad\r\n"} {:prefix "bad\n"}
+                   {:header "content-type"} {:header "accept-encoding"} {:header "X-Bad\r\n"} {:prefix "bad\n"}
                    {:prefix nil} {:allowed-calls nil} {:allowed-calls [["PATCH" "/a?q=1"]]}
                    {:allowed-calls [["PATCH" "/a/%2e%2e"]]} {:calls-per-minute 0} {:extra true}]]
         (should-not (sut/policy? (merge valid bad))))))
+  (it "accepts optional header names but rejects credentials, hop-by-hop fields and duplicate spellings"
+    (let [policy {:tier :standing :pin "https://orchard.example" :ref "fruit" :header "X-Key"}]
+      (should (sut/policy? (assoc policy :forward-headers ["X-Flavor"])))
+      (doseq [headers [nil ["X-Key"] ["Authorization"] ["Origin"] ["Accept-Encoding"] ["Cookie"]
+                       ["Connection"] ["X-Flavor" "x-flavor"] ["Bad\r\nHeader"]]]
+        (should-not (sut/policy? (assoc policy :forward-headers headers))))))
   )

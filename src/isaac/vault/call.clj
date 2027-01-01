@@ -65,7 +65,7 @@
 (def FORBIDDEN_HEADERS
   #{"host" "connection" "proxy-connection" "proxy-authorization" "proxy-authenticate" "keep-alive" "te"
     "transfer-encoding" "content-length" "content-type" "content-encoding" "accept" "expect" "trailer" "upgrade"
-    "cookie" "set-cookie" "user-agent"})
+    "accept-encoding" "cookie" "origin" "set-cookie" "user-agent"})
 
 (defn- key-header? [value]
   (and (string? value) (re-matches #"[A-Za-z0-9!#$%&'*+.^_`|~-]{1,64}" value)

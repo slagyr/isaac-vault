@@ -117,6 +117,22 @@
       (should= "/fruit?pick=yes" target)
       (should= "body" body)))
 
+  (it "rejects a nominated credential header and does not forward other nominated hop-by-hop fields"
+    (approve! @service @credential)
+    (should-contain "403" (request! @listener "/fruit/fruit"
+                                    (str (authorized-headers) "Connection: X-Api-Key\r\n")))
+    (should= [] @@recorded)
+    (should-contain "200" (request! @listener "/fruit/fruit"
+                                    (str (authorized-headers) "Connection: close, X-Flavor\r\nX-Flavor: local\r\n")))
+    (should-be-nil (get-in (first @@recorded) [:headers "X-flavor"])))
+
+  (it "accepts plain chunked uploads and forwards only the decoded body"
+    (approve! @service @credential)
+    (should-contain "200" (request! @listener "/fruit/fruit"
+                                    (str (authorized-headers) "Transfer-Encoding: chunked\r\n")
+                                    "2\r\nbo\r\n2\r\ndy\r\n0\r\n\r\n"))
+    (should= "body" (:body (first @@recorded))))
+
   (it "keeps a per-use approval and its in-flight answer alive after claiming it"
     (let [options (assoc-in @options [:policy ["call" "fruit"] :tier] :per-use)
           reached (promise) release (promise)]

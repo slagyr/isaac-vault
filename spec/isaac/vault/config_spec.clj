@@ -54,4 +54,10 @@
       (with-redefs [sut/read-config! (constantly {:policy policy})
                     onepassword/sdk-resolver (fn [& _] (throw (AssertionError. "adapter was invoked")))]
         (should-throw clojure.lang.ExceptionInfo "invalid broker configuration" (sut/load! "not-read")))))
+  (it "requires well-formed pass digests and a loopback-port setting before opening the vault"
+    (doseq [settings [nil {:port 70000 :passes {"runner" (apply str (repeat 64 "1"))}}
+                      {:port 8000 :passes {"runner" "plaintext"}} {:port 8000 :passes {}}]]
+      (with-redefs [sut/read-config! (constantly {:policy {} :local-address settings})
+                    onepassword/sdk-resolver (fn [& _] (throw (AssertionError. "adapter was invoked")))]
+        (should-throw clojure.lang.ExceptionInfo "invalid broker configuration" (sut/load! "not-read")))))
   )
