@@ -5,7 +5,7 @@
             [isaac.vault.https-fixture :as https]
             [isaac.vault.integrity :as integrity]
             [speclj.core :refer :all])
-  (:import (java.util.concurrent TimeUnit)))
+  (:import (java.net Proxy ProxySelector)))
 
 (def SAMPLE "marmalade<&!43")
 
@@ -39,6 +39,20 @@
         (should= {:error "call not sent"} (invoke! origin nil {}))
         (should= {:error "call not sent"} (invoke! (str/replace origin "localhost" "127.0.0.1") (https/trust) {}))
         (should= 0 @hits))))
+
+  (it "never consults the host's proxy selector for call routing"
+    (let [routes (atom 0)
+          previous (ProxySelector/getDefault)
+          selector (proxy [ProxySelector] []
+                     (select [_] (swap! routes inc) [Proxy/NO_PROXY])
+                     (connectFailed [_ _ _]))
+          {:keys [origin service]} (https/start! #(https/send! % 200 {} "ok"))]
+      (with-open [_ service]
+        (try
+          (ProxySelector/setDefault selector)
+          (should= 200 (:code (invoke! origin (https/trust) {})))
+          (should= 0 @routes)
+          (finally (ProxySelector/setDefault previous))))))
 
   (it "returns a redirect without following it, even within the same origin"
     (let [hits (atom [])

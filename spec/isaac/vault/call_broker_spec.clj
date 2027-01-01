@@ -195,4 +195,20 @@
         (should-contain "onepassword/read-failed" (str errors))
         (should-not-contain "sample-credential" (str errors))
         (should-not-contain "sample-credential" (pr-str (store/audit-events (:conn broker)))))))
+
+  (it "uses local terminal approval for only one call, even on a standing policy"
+    (let [hits (atom 0)
+          {:keys [origin service]} (https/start! #(do (swap! hits inc) (https/send! % 200 {} "ok")))
+          settings (-> POLICY (assoc :pin origin :tier :standing) (dissoc :lease-seconds))]
+      (with-open [_ service broker (sut/open! (assoc @options :policy {["call" "orchard"] settings}
+                                                     :call-transport {:ssl (https/trust)}))]
+        (invoke! broker {})
+        (should= "approved" (sut/approve-terminal! broker "req-1" (constantly true)))
+        (should= 0 @hits)
+        (should= 200 (:code (invoke! broker {})))
+        (should= {:id "req-2" :status "pending"} (invoke! broker {}))
+        (sut/approve-terminal! broker "req-2" (constantly true))
+        (swap! @clock #(.plusSeconds % 300))
+        (should= {:id "req-3" :status "pending"} (invoke! broker {}))
+        (should= 1 @hits))))
   )

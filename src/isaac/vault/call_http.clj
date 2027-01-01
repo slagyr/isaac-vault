@@ -3,7 +3,7 @@
             [isaac.vault.integrity :as integrity]
             [isaac.vault.json :as json])
   (:import (java.io InputStream IOException)
-           (java.net URI URLEncoder)
+           (java.net Proxy Socket URI URLEncoder)
            (java.nio ByteBuffer CharBuffer)
            (java.nio.charset StandardCharsets)
            (java.util Arrays Base64 Locale)
@@ -15,6 +15,8 @@
            (org.apache.hc.client5.http.impl ChainElement)
            (org.apache.hc.client5.http.impl.classic HttpClients)
            (org.apache.hc.client5.http.impl.io ManagedHttpClientConnectionFactory PoolingHttpClientConnectionManagerBuilder)
+           (org.apache.hc.client5.http.impl.routing DefaultRoutePlanner)
+           (org.apache.hc.client5.http.io DetachedSocketFactory)
            (org.apache.hc.client5.http.ssl ClientTlsStrategyBuilder)
            (org.apache.hc.core5.http ClassicHttpRequest ClassicHttpResponse ContentType Header HttpHost)
            (org.apache.hc.core5.http.config Http1Config)
@@ -119,11 +121,14 @@
         factory (-> (ManagedHttpClientConnectionFactory/builder) (.http1Config limits) .build)
         connection (-> (ConnectionConfig/custom) (.setConnectTimeout timeout) (.setSocketTimeout timeout) .build)
         manager (cond-> (-> (PoolingHttpClientConnectionManagerBuilder/create) (.setConnectionFactory factory)
-                            (.setDefaultConnectionConfig connection))
+                            (.setDefaultConnectionConfig connection)
+                            (.setDetachedSocketFactory (reify DetachedSocketFactory
+                                                         (create [_ _] (Socket. Proxy/NO_PROXY)))))
                   ssl (.setTlsSocketStrategy (-> (ClientTlsStrategyBuilder/create) (.setSslContext ssl) .buildClassic)))
         config (-> (RequestConfig/custom) (.setAuthenticationEnabled false) (.setProtocolUpgradeEnabled false)
                    (.setResponseTimeout timeout) .build)]
     (-> (HttpClients/custom) (.setConnectionManager (.build manager)) (.setDefaultRequestConfig config)
+        (.setRoutePlanner (DefaultRoutePlanner. nil))
         .disableRedirectHandling .disableAutomaticRetries .disableContentCompression .disableCookieManagement
         .disableDefaultUserAgent (.setTlsRequired true)
         (.addExecInterceptorBefore (.name ChainElement/MAIN_TRANSPORT) "vault-authorization"
