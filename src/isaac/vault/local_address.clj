@@ -7,7 +7,7 @@
             [isaac.vault.local-wire :as wire]
             [isaac.vault.stream-http :as http]
             [isaac.vault.stream-redaction :as redact])
-  (:import (java.io BufferedInputStream ByteArrayInputStream Closeable EOFException)
+  (:import (java.io BufferedInputStream Closeable EOFException)
            (java.net InetAddress InetSocketAddress ServerSocket Socket SocketException)
            (java.security MessageDigest)
            (java.util HexFormat)
@@ -17,6 +17,7 @@
 (def MAX_PEERS 64)
 (def WRONG_PASS_LIMIT 60)
 (def HEAD_MS 5000)
+(def UPLOAD_BUDGET (* 128 1024 1024))
 (def SILENCE_MS 300000)
 (def TOTAL_MS 3600000)
 
@@ -81,29 +82,41 @@
 (defn- assert-open! [state]
   (when-not (= :open (:status @state)) (throw (EOFException.))))
 
+(defn- retire! [{:keys [transport users]}]
+  (http/retire-pool! transport)
+  (when (zero? @users) (http/close-pool! transport)))
+
 (defn- scavenge! [pools]
   (locking pools
-    (doseq [[site {:keys [live? client]}] @pools :when (not (live?))]
-      (swap! pools dissoc site)
-      (http/close-pool! client))))
+    (doseq [[site {:keys [live?] :as pool}] @pools :when (not (live?))]
+      (retire! pool)
+      (swap! pools dissoc site))))
 
 (defn- new-pool [ssl silence-ms key]
   {:blank (call-http/redactor key) :nodes (redact/scanner (call-http/key-forms key))
-   :client (http/open-pool ssl silence-ms MAX_STREAMS)})
+   :transport (http/open-pool ssl silence-ms MAX_STREAMS) :users (volatile! 0)})
 
 (defn- with-pool! [{:keys [pools ssl silence-ms]} site {:keys [generation key-live? key]} send!]
   (if generation
-    (let [pool (locking pools
-                 (when-not (and @pools (key-live?)) (wire/reject! 502 "call may have gone through"))
-                 (let [old (get @pools site)]
-                   (if (identical? (:generation old) generation) old
-                       (let [pool (assoc (new-pool ssl silence-ms key) :generation generation :live? key-live?)]
-                         (when old (http/close-pool! (:client old)))
-                         (swap! pools assoc site pool)
-                         pool))))]
-      (send! pool))
-    (let [{:keys [client] :as pool} (new-pool ssl silence-ms key)]
-      (try (send! pool) (finally (http/close-pool! client))))))
+    (let [{:keys [users] :as pool}
+          (locking pools
+            (when-not (and @pools (key-live?)) (wire/reject! 502 "call may have gone through"))
+            (let [old (get @pools site)
+                  pool (if (identical? (:generation old) generation) old
+                           (let [fresh (assoc (new-pool ssl silence-ms key) :generation generation :live? key-live?)]
+                             (when old (retire! old))
+                             (swap! pools assoc site fresh)
+                             fresh))]
+              (vswap! (:users pool) inc)
+              pool))]
+      (try (send! pool)
+           (finally
+             (locking pools
+               (vswap! users dec)
+               ;; A response that was already reusable when retired can still return its socket.
+               (when-not (identical? pool (get @pools site)) (retire! pool))))))
+    (let [{:keys [transport] :as pool} (new-pool ssl silence-ms key)]
+      (try (send! pool) (finally (http/close-pool! transport))))))
 
 (defn- broker-error! [response {:keys [id error status]}]
   (cond
@@ -137,21 +150,21 @@
         (broker/prepare-stream! broker site target)]
     (if reply (broker-error! reply! reply)
         (let [settings (:policy intent)
-              ^bytes data staged
-              outbound (assoc target :headers (forwarded settings headers pass)
-                                     :length (if data (alength data) 0)
-                                     :body (when data (ByteArrayInputStream. data)))
+              outbound (assoc (merge target staged) :headers (forwarded settings headers pass))
               sent? (volatile! false)
               chunked? (volatile! false)]
           (.submit ^java.util.concurrent.ExecutorService workers ^Runnable
                    #(try (.read ^java.io.InputStream in) (finally (stop))))
           (try
             (with-pool! server site prepared
-              (fn [{:keys [client blank] :as pool}]
+              (fn [{:keys [transport blank] :as pool}]
                 (vswap! audit assoc :blank blank)
-                (http/send! client settings outbound key pool
-                            {:authorize! #(and (= :open (:status @state)) (or (not generation) (key-live?))
-                                               (broker/claim-stream! broker intent grant stop expired-at))
+                (http/send! (:client transport) settings outbound key pool
+                            {:authorize! #(do
+                                           (when (and generation (not (key-live?)))
+                                             (wire/reject! 502 "call may have gone through"))
+                                           (and (= :open (:status @state))
+                                                (broker/claim-stream! broker intent grant stop expired-at)))
                              :sent? sent? :install-cancel! #(cancel-with! state %)
                              :start! (fn [code fields entity?]
                                        (assert-open! state)
@@ -174,17 +187,23 @@
                     (reply! 502 "call may have gone through" nil))))
             (finally (broker/finish-stream! broker stop)))))))
 
-(defn- handle! [{:keys [broker port passes failures ^Semaphore slots maximum] :as server} ^Socket socket state]
+(defn- handle! [{:keys [broker port passes failures ^Semaphore slots maximum
+                       ^Semaphore upload-budget upload-block ^ScheduledThreadPoolExecutor timer] :as server}
+                ^Socket socket state head-deadline]
   (let [in (BufferedInputStream. (.getInputStream socket))
         out (.getOutputStream socket)
         audit (volatile! {:bytes 0 :code 502})
         last-activity (volatile! (System/nanoTime))
         expires (volatile! Long/MAX_VALUE)
         touch! #(vreset! last-activity (System/nanoTime))
-        alarm (monitor! server socket state last-activity expires)]
+        alarm (monitor! server socket state last-activity expires)
+        head-alarm (.schedule timer ^Runnable #(stop! state socket)
+                              (max 0 (- head-deadline (System/nanoTime))) TimeUnit/NANOSECONDS)]
     (try
-      (.setSoTimeout socket HEAD_MS)
       (let [{:keys [request headers]} (wire/read-head! in)
+            _ (.cancel head-alarm false)
+            _ (when (>= (System/nanoTime) head-deadline) (stop! state socket))
+            _ (assert-open! state)
             {:keys [site method rest] :as route} (route request)
             policy (get (:policy broker) ["call" site])
             pass (pass-value headers (some-> (:header policy) str/lower-case))
@@ -201,12 +220,17 @@
             (wire/reject! 403 "call not allowed"))
           (vswap! audit assoc :site site :method method :path (:path target))
           (when-not (.tryAcquire slots) (wire/reject! 503 "calls busy"))
-          (try
-            (.setSoTimeout socket 0)
-            (touch!)
-            (let [body (wire/read-body! in length maximum touch!)]
-              (relay! server socket in out state touch! expires route headers pass body audit))
-            (finally (.release slots)))))
+          (let [reserved (volatile! 0)
+                reserve! (fn [n]
+                           (when-not (.tryAcquire upload-budget (int n)) (wire/reject! 503 "calls busy"))
+                           (vswap! reserved + n))]
+            (try
+              (touch!)
+              (let [body (wire/read-body! in length maximum upload-block reserve! touch!)]
+                (relay! server socket in out state touch! expires route headers pass body audit))
+              (finally
+                (.release upload-budget (int @reserved))
+                (.release slots))))))
       (catch clojure.lang.ExceptionInfo e
         (when-let [{:keys [code error]} (ex-data e)]
           (when (and code (= :open (:status @state)) (not (:started? @audit)))
@@ -216,32 +240,34 @@
         (swap! state assoc :status :done)
         (close! socket)
         (.cancel alarm false)
+        (.cancel head-alarm false)
         (let [{:keys [blank pass-value] :as event} @audit]
           (broker/audit-stream! broker event (audit-blank blank pass-value)))))))
 
-(defn- serve! [{:keys [^ServerSocket listener ^Semaphore peers workers active] :as server}]
+(defn- serve! [{:keys [^ServerSocket listener ^Semaphore peers workers active head-ms] :as server}]
   (try
     (while (not (.isClosed listener))
       (let [socket (.accept listener)]
         (if-not (.tryAcquire peers)
           (try (wire/write-error! (.getOutputStream socket) 503 "calls busy" nil) (finally (close! socket)))
-          (let [state (atom {:status :open})]
+          (let [state (atom {:status :open})
+                head-deadline (+ (System/nanoTime) (* head-ms 1000000))]
             (swap! active assoc socket state)
             (try
               (.submit ^java.util.concurrent.ExecutorService workers ^Runnable
-                       #(try (handle! server socket state)
+                       #(try (handle! server socket state head-deadline)
                              (finally (close! socket) (swap! active dissoc socket) (.release peers))))
               (catch RejectedExecutionException _ (close! socket) (swap! active dissoc socket) (.release peers)))))))
     (catch SocketException _ nil)))
 
-(defrecord LocalListener [^ServerSocket listener port acceptor workers timer active pools]
+(defrecord LocalListener [^ServerSocket listener port acceptor workers timer active pools upload-budget]
   Closeable
   (close [_]
     (close! listener)
     (.join ^Thread acceptor 1000)
     (doseq [[socket state] @active] (stop! state socket))
     (locking pools
-      (doseq [{:keys [client]} (vals (first (reset-vals! pools nil)))] (http/close-pool! client)))
+      (doseq [{:keys [transport]} (vals (first (reset-vals! pools nil)))] (http/close-pool! transport)))
     (.shutdownNow ^ScheduledThreadPoolExecutor timer)
     (.shutdownNow ^java.util.concurrent.ExecutorService workers)
     (.awaitTermination ^java.util.concurrent.ExecutorService workers 5 TimeUnit/SECONDS)))
@@ -251,11 +277,14 @@
   (let [listener (ServerSocket.)]
     (try
       (.bind listener (InetSocketAddress. (InetAddress/getByName "127.0.0.1") (int port)) 64)
-      (let [{:keys [ssl local-silence-ms local-total-ms local-max-bytes]} (:call-transport broker)
+      (let [{:keys [ssl local-silence-ms local-total-ms local-max-bytes local-head-ms local-upload-budget]} (:call-transport broker)
+            upload-budget (or local-upload-budget UPLOAD_BUDGET)
             opts {:port (.getLocalPort listener) :broker broker :listener listener :ssl ssl
                   :active (atom {}) :pools (atom {}) :failures (atom [nil 0])
                   :slots (Semaphore. MAX_STREAMS) :peers (Semaphore. MAX_PEERS)
                   :silence-ms (or local-silence-ms SILENCE_MS) :total-ms (or local-total-ms TOTAL_MS)
+                  :head-ms (or local-head-ms HEAD_MS) :upload-budget (Semaphore. upload-budget)
+                  :upload-block (min wire/UPLOAD_BLOCK upload-budget)
                   :maximum (or local-max-bytes wire/MAX_BODY)
                   :passes (mapv (fn [[name hash]] [name (.parseHex (HexFormat/of) ^String hash)]) passes)
                   :workers (Executors/newVirtualThreadPerTaskExecutor)

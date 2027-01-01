@@ -3,12 +3,14 @@
             [isaac.vault.call :as call]
             [isaac.vault.integrity :as integrity]
             [isaac.vault.json :as json])
-  (:import (java.io ByteArrayOutputStream EOFException InputStream OutputStream)
-           (java.nio.charset StandardCharsets)))
+  (:import (java.io ByteArrayInputStream ByteArrayOutputStream EOFException InputStream OutputStream SequenceInputStream)
+           (java.nio.charset StandardCharsets)
+           (java.util Collections)))
 
 (def MAX_LINE 8192)
 (def MAX_HEADERS 64)
 (def MAX_BODY (* 32 1024 1024))
+(def UPLOAD_BLOCK (* 64 1024))
 
 (defn reject! [code error] (throw (ex-info error {:code code :error error})))
 
@@ -51,31 +53,49 @@
       (when (> n maximum) (reject! 413 "request too large"))
       (if transfer :chunked n))))
 
-(defn- copy-n! [^InputStream in ^OutputStream out n ^bytes buffer touch!]
-  (loop [remaining n]
+(defn- read-n! [^InputStream in ^bytes buffer offset n touch!]
+  (loop [position offset remaining n]
     (when (pos? remaining)
-      (let [read (.read in buffer 0 (int (min remaining (alength buffer))))]
+      (let [read (.read in buffer (int position) (int remaining))]
         (when (neg? read) (throw (EOFException.)))
         (touch!)
-        (.write out buffer 0 read)
-        (recur (- remaining read))))))
+        (recur (+ position read) (- remaining read))))))
 
-(defn read-body! [in length maximum touch!]
-  ;; Stage only a bounded body. This also lets a dedicated reader observe disconnects while
-  ;; the response is silent, without contending with an upstream writer for the input stream.
-  (when (or (= :chunked length) (pos? length))
-    (let [out (ByteArrayOutputStream. 8192) buffer (byte-array 8192)]
-      (if (= :chunked length)
-        (loop [total 0]
-          (let [line (line! in 16)]
-            (when-not (re-matches #"[0-9a-fA-F]{1,8}" line) (reject! 400 "invalid request framing"))
-            (let [n (Long/parseLong line 16)]
-              (when (> (+ total n) maximum) (reject! 413 "request too large"))
-              (when (pos? n) (copy-n! in out n buffer touch!))
-              (when-not (= "" (line! in 0)) (reject! 400 "invalid request framing"))
-              (when (pos? n) (recur (+ total n))))))
-        (copy-n! in out length buffer touch!))
-      (.toByteArray out))))
+(defn- append-chunk! [in size block-size reserve! touch! blocks ^bytes block offset]
+  (loop [remaining size blocks blocks block block offset offset]
+    (cond
+      (zero? remaining) [blocks block offset]
+      (or (nil? block) (= offset (alength ^bytes block)))
+      (do (reserve! block-size)
+          (recur remaining (cond-> blocks block (conj (ByteArrayInputStream. block))) (byte-array block-size) 0))
+      :else (let [n (min remaining (- (alength ^bytes block) offset))]
+              (read-n! in block offset n touch!)
+              (recur (- remaining n) blocks block (+ offset n))))))
+
+(defn- read-chunked! [in maximum block-size reserve! touch!]
+  (loop [total 0 blocks [] block nil offset 0]
+    (let [line (line! in 16)]
+      (when-not (re-matches #"[0-9a-fA-F]{1,8}" line) (reject! 400 "invalid request framing"))
+      (let [n (Long/parseLong line 16)]
+        (when (> (+ total n) maximum) (reject! 413 "request too large"))
+        (let [[blocks block offset] (append-chunk! in n block-size reserve! touch! blocks block offset)]
+          (when-not (= "" (line! in 0)) (reject! 400 "invalid request framing"))
+          (if (pos? n)
+            (recur (+ total n) blocks block offset)
+            (when (pos? total)
+              {:length total
+               :body (SequenceInputStream. (Collections/enumeration
+                                             (conj blocks (ByteArrayInputStream. block 0 (int offset)))))})))))))
+
+(defn read-body! [in length maximum block-size reserve! touch!]
+  ;; Reserve before allocating. Fixed-length bodies need one array; chunked bodies use
+  ;; fixed-size blocks, so many tiny chunks do not increase the number of allocations held.
+  (cond
+    (= :chunked length) (read-chunked! in maximum (min block-size maximum) reserve! touch!)
+    (pos? length) (do (reserve! length)
+                      (let [body (byte-array length)]
+                        (read-n! in body 0 length touch!)
+                        {:length length :body (ByteArrayInputStream. body)}))))
 
 (def REASON {200 "OK" 400 "Bad Request" 401 "Unauthorized" 403 "Forbidden" 413 "Content Too Large"
              429 "Too Many Requests" 502 "Bad Gateway" 503 "Service Unavailable"})

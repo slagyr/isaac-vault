@@ -7,6 +7,7 @@
             [isaac.vault.json :as json]
             [isaac.vault.local-address :as sut]
             [isaac.vault.local-wire :as wire]
+            [isaac.vault.secret-cache :as cache]
             [isaac.vault.store :as store]
             [speclj.core :refer :all])
   (:import (java.io BufferedInputStream Closeable EOFException IOException)
@@ -33,6 +34,10 @@
   (with-open [socket (connect listener)]
     (send! socket (str "POST " target " HTTP/1.1\r\nHost: localhost:" (:port listener) "\r\n" headers "\r\n" body))
     (String. (.readAllBytes (.getInputStream socket)) StandardCharsets/UTF_8)))
+
+(defn- upload-head! [^Socket peer listener path headers]
+  (send! peer (str "POST /fruit/fruit" path " HTTP/1.1\r\nHost: localhost:" (:port listener) "\r\n"
+                   "Authorization: Bearer " PASS "\r\n" headers "\r\n")))
 
 (defn- response-head! [in]
   (let [head (wire/read-head! in)] (:request head)))
@@ -222,6 +227,101 @@
     (should-contain "200" (request! @listener "/fruit/fruit" (authorized-headers)))
     (should= 2 (count (distinct (map :port @@recorded))))
     (should= 2 @@reads))
+
+  (it "lets a standing answer finish on an expired generation while new calls use a fresh key"
+    (approve! @service @credential)
+    (let [release (promise) reached (promise)]
+      (reset! @response (fn [exchange]
+                          (if (= "hold" (.getRawQuery (.getRequestURI exchange)))
+                            (hold-response! exchange reached release)
+                            (https/send! exchange 200 {} "ok"))))
+      (try
+        (with-open [peer (connect @listener)]
+          (upload-head! peer @listener "?hold" "")
+          (let [in (BufferedInputStream. (.getInputStream peer))]
+            (should-contain "200" (response-head! in))
+            (should= "begin!" (piece! in))
+            (swap! @clock #(.plusSeconds % 3601))
+            (should-contain "200" (request! @listener "/fruit/fruit" (authorized-headers)))
+            (should= 2 @@reads)
+            (deliver release true)
+            (should= "" (piece! in))))
+        (finally (deliver release true)))))
+
+  (it "lets an already-authorized answer finish when another call gets a 401"
+    (approve! @service @credential)
+    (let [release (promise) reached (promise)]
+      (reset! @response (fn [exchange]
+                          (if (= "hold" (.getRawQuery (.getRequestURI exchange)))
+                            (hold-response! exchange reached release)
+                            (https/send! exchange 401 {} "denied"))))
+      (try
+        (with-open [peer (connect @listener)]
+          (upload-head! peer @listener "?hold" "")
+          (let [in (BufferedInputStream. (.getInputStream peer))]
+            (should-contain "200" (response-head! in))
+            (should= "begin!" (piece! in))
+            (should-contain "401" (request! @listener "/fruit/fruit" (authorized-headers)))
+            (should (await! #(empty? @(:pools @listener))))
+            (deliver release true)
+            (should= "" (piece! in))))
+        (finally (deliver release true)))))
+
+  (it "still cuts a retired answer on revocation of its grant"
+    (let [id (approve! @service @credential)
+          release (promise) reached (promise)]
+      (reset! @response #(hold-response! % reached release))
+      (try
+        (with-open [peer (connect @listener)]
+          (upload-head! peer @listener "" "")
+          (let [in (BufferedInputStream. (.getInputStream peer))]
+            (should-contain "200" (response-head! in))
+            (should= "begin!" (piece! in))
+            (swap! @clock #(.plusSeconds % 3601))
+            (should (await! #(empty? @(:pools @listener))))
+            ;; A retired answer must still be registered and reachable by revoke!.
+            (should= 1 (count @(:stream-uses @service)))
+            (should (broker/revoke-grant! @service id))
+            (should-throw EOFException (piece! in))))
+        (finally (deliver release true)))))
+
+  (it "refuses over-budget uploads before reading or sending them and releases capacity for the next caller"
+    (let [options (update @options :call-transport assoc :local-upload-budget 8)]
+      (with-open [service (broker/open! options) local (sut/start! service {:port 0 :passes PASSES})]
+        (approve! service @credential)
+        (with-open [peer (connect local)]
+          (upload-head! peer local "" "Content-Length: 8\r\n")
+          (should (await! #(and (:upload-budget local) (zero? (.availablePermits ^java.util.concurrent.Semaphore
+                                                                              (:upload-budget local))))))
+          (should-contain "503" (request! local "/fruit/fruit" (str (authorized-headers) "Content-Length: 1\r\n")))
+          (should= [] @@recorded)
+          (.close peer))
+        (should (await! #(= 8 (.availablePermits ^java.util.concurrent.Semaphore (:upload-budget local)))))
+        (should-contain "200" (request! local "/fruit/fruit" (str (authorized-headers) "Content-Length: 1\r\n") "x"))
+        (should= ["x"] (map :body @@recorded)))))
+
+  (it "uses one deadline for the whole request head despite continued input"
+    (let [options (update @options :call-transport assoc :local-head-ms 400)]
+      (with-open [service (broker/open! options) local (sut/start! service {:port 0 :passes PASSES})
+                  peer (connect local)]
+        (.setSoTimeout peer 1400)
+        (send! peer "POST /fruit/fruit HTTP/1.1\r\n")
+        (let [writer (Thread/startVirtualThread
+                       #(try (while true (send! peer "X") (Thread/sleep 30))
+                             (catch IOException _ nil)))]
+          (try
+            (should= -1 (.read (.getInputStream peer)))
+            (finally (.close peer) (.join writer 1000))))
+        (should= [] @@recorded)
+        (should= [] (broker/pending service)))))
+
+  (it "reports an expired key at the send boundary as unavailable rather than a policy denial"
+    (approve! @service @credential)
+    (let [checks (atom 0) live? cache/live-ticket?]
+      (with-redefs [cache/live-ticket? (fn [& args]
+                                       (and (<= (swap! checks inc) 1) (apply live? args)))]
+        (should-contain "502" (request! @listener "/fruit/fruit" (authorized-headers)))))
+    (should= [] @@recorded))
 
   (it "writes the witnessed stream audit without queries, passes, keys, bodies or headers"
     (approve! @service @credential)

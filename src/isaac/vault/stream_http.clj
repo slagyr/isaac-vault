@@ -7,14 +7,15 @@
            (org.apache.hc.client5.http.classic ExecChain ExecChain$Scope ExecChainHandler)
            (org.apache.hc.client5.http.classic.methods HttpUriRequestBase)
            (org.apache.hc.client5.http.config ConnectionConfig RequestConfig)
-           (org.apache.hc.client5.http.impl ChainElement)
+           (org.apache.hc.client5.http.impl ChainElement DefaultClientConnectionReuseStrategy)
            (org.apache.hc.client5.http.impl.classic CloseableHttpClient HttpClients)
-           (org.apache.hc.client5.http.impl.io ManagedHttpClientConnectionFactory PoolingHttpClientConnectionManagerBuilder)
+           (org.apache.hc.client5.http.impl.io ManagedHttpClientConnectionFactory PoolingHttpClientConnectionManager
+                                                          PoolingHttpClientConnectionManagerBuilder)
            (org.apache.hc.client5.http.impl.routing DefaultRoutePlanner)
            (org.apache.hc.client5.http.io DetachedSocketFactory)
            (org.apache.hc.client5.http.protocol HttpClientContext)
            (org.apache.hc.client5.http.ssl ClientTlsStrategyBuilder)
-           (org.apache.hc.core5.http ClassicHttpRequest ClassicHttpResponse Header HttpHost)
+           (org.apache.hc.core5.http ClassicHttpRequest ClassicHttpResponse ConnectionReuseStrategy Header HttpHost)
            (org.apache.hc.core5.http.config Http1Config)
            (org.apache.hc.core5.http.io.entity BasicHttpEntity)
            (org.apache.hc.core5.io CloseMode)
@@ -47,16 +48,28 @@
                             (.setDetachedSocketFactory (reify DetachedSocketFactory
                                                          (create [_ _] (Socket. Proxy/NO_PROXY)))))
                   ssl (.setTlsSocketStrategy (-> (ClientTlsStrategyBuilder/create) (.setSslContext ssl) .buildClassic)))
+        manager (.build manager)
+        retired? (volatile! false)
         config (-> (RequestConfig/custom) (.setAuthenticationEnabled false) (.setProtocolUpgradeEnabled false)
                    (.setResponseTimeout timeout) (.setConnectionRequestTimeout timeout) .build)]
-    (-> (HttpClients/custom) (.setConnectionManager (.build manager)) (.setDefaultRequestConfig config)
-        (.setRoutePlanner (DefaultRoutePlanner. nil))
-        .disableRedirectHandling .disableAutomaticRetries .disableContentCompression .disableCookieManagement
-        .disableDefaultUserAgent (.setTlsRequired true)
-        (.addExecInterceptorBefore (.name ChainElement/MAIN_TRANSPORT) "vault-stream-authorization" (before-send))
-        .build)))
+    {:manager manager :retired? retired?
+     :client (-> (HttpClients/custom) (.setConnectionManager manager) (.setDefaultRequestConfig config)
+                 (.setConnectionReuseStrategy
+                   (reify ConnectionReuseStrategy
+                     (keepAlive [_ request response context]
+                       (and (not @retired?)
+                            (.keepAlive DefaultClientConnectionReuseStrategy/INSTANCE request response context)))))
+                 (.setRoutePlanner (DefaultRoutePlanner. nil))
+                 .disableRedirectHandling .disableAutomaticRetries .disableContentCompression .disableCookieManagement
+                 .disableDefaultUserAgent (.setTlsRequired true)
+                 (.addExecInterceptorBefore (.name ChainElement/MAIN_TRANSPORT) "vault-stream-authorization" (before-send))
+                 .build)}))
 
-(defn close-pool! [^CloseableHttpClient client] (.close client CloseMode/IMMEDIATE))
+(defn retire-pool! [{:keys [^PoolingHttpClientConnectionManager manager retired?]}]
+  (vreset! retired? true)
+  (.closeIdle manager TimeValue/ZERO_MILLISECONDS))
+
+(defn close-pool! [{:keys [^CloseableHttpClient client]}] (.close client CloseMode/IMMEDIATE))
 
 (defn- response-headers [blank ^ClassicHttpResponse response]
   (into {} (keep (fn [name]
@@ -97,6 +110,7 @@
             code (.getCode response)]
         (touch!)
         (try
+          (when (= code 401) (reject-key!))
           (when (or (< code 200) (encoded? response)) (throw (IOException. "unsupported response")))
           (when-not (= (str code) (call-http/scrub blank code)) (throw (IOException. "unsupported status")))
           (let [entity (.getEntity response)]
@@ -104,7 +118,5 @@
             (when entity (copy-body! (.getContent entity) nodes write! touch!))
             (finish!))
           (catch Exception e (abort!) (throw e))
-          (finally
-            (when (= code 401) (reject-key!))
-            (.close response))))
+          (finally (.close response))))
       (catch Exception e (abort!) (throw e)))))
