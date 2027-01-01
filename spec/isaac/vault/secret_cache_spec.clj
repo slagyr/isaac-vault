@@ -29,11 +29,14 @@
 
   (it "remembers every reusable field independently and does not mix aliases"
     (let [fields #{:key :username :password :card-number :expiration :cvv}]
-      (read! @cache "fruit" fields @reader)
+      (read! @cache "fruit" #{:password} @reader)
+      (let [other-fields (disj fields :password)]
+        (should= (zipmap other-fields (repeat "bibelot-2"))
+                 (read! @cache "fruit" other-fields @reader)))
       (should= {:password "bibelot-1"} (read! @cache "fruit" #{:password} @reader))
-      (should= {:password "bibelot-2"} (read! @cache "nuts" #{:password} @reader))
-      (should= {:username "bibelot-1"} (read! @cache "fruit" #{:username} @reader))
-      (should= [fields #{:password}] @@reads)))
+      (should= {:password "bibelot-3"} (read! @cache "nuts" #{:password} @reader))
+      (should= {:username "bibelot-2"} (read! @cache "fruit" #{:username} @reader))
+      (should= [#{:password} (disj fields :password) #{:password}] @@reads)))
 
   (it "reads a code afresh even when a password in the same read is remembered"
     (let [fields #{:password :one-time-code}]
