@@ -5,6 +5,9 @@
             [isaac.vault.client.module :as sut]
             [speclj.core :refer :all]))
 
+(defn- call-with-keys [as-key handler]
+  (fn [args] (handler (update-keys args as-key))))
+
 (describe "Isaac integration"
   (it "lists only the request ID and broker summary from the pending client API"
     (let [called (atom [])
@@ -20,66 +23,85 @@
                   [200 {"status" "approved"}])]
       (should= :approved (source/approve (sut/source send!) "req-19" "  opaque proof\n"))))
 
-  (it "sends only status and request ID to the agent socket"
-    (let [call! (fn [socket request]
-                  (should= ["/fixture/vault.sock" {:op "status" :id "req-19"}] [socket request])
-                  {"status" "pending"})]
-      (with-redefs [sut/socket-call! call!]
-        (let [tool (sut/status-tool {:socket-path "/fixture/vault.sock"})]
-          (should= "{\"status\":\"pending\"}" ((:handler tool) {"id" "req-19"}))))))
+  (for [[key-form as-key] [["string keys" identity] ["keyword keys" keyword]]]
+    (context key-form
+      (it "sends only status and request ID to the agent socket"
+        (let [call! (fn [socket request]
+                      (should= ["/fixture/vault.sock" {:op "status" :id "req-19"}] [socket request])
+                      {"status" "pending"})]
+          (with-redefs [sut/socket-call! call!]
+            (let [tool (sut/status-tool {:socket-path "/fixture/vault.sock"})]
+              (should= "{\"status\":\"pending\"}" ((call-with-keys as-key (:handler tool)) {"id" "req-19"}))))))
 
-  (it "requests a typed action on the agent socket without sending arbitrary fields"
-    (let [call! (fn [socket request]
-                  (should= ["/fixture/vault.sock" {:op "request" :action "checkout" :params {:site "orchard" :max 10}}]
-                           [socket request])
-                  {"id" "req-19" "status" "pending"})]
-      (with-redefs [sut/socket-call! call!
-                    config/resolved-slice (constantly "https://approve.example:8443")]
-        (let [submit! (:handler (sut/request-tool {:socket-path "/fixture/vault.sock"}))]
-          (should= "Invalid Vault request" (submit! {"action" "login" "site" "orchard" "proof" "unexpected"}))
-          (should= (str "{\"id\":\"req-19\",\"status\":\"pending\","
-                        "\"approve\":\"https://approve.example:8443/approval/req-19\"}")
-                   (submit! {"action" "checkout" "site" "orchard" "max" 10}))))))
+      (it "requests a typed action on the agent socket without sending arbitrary fields"
+        (let [call! (fn [socket request]
+                      (should= ["/fixture/vault.sock" {:op "request" :action "checkout" :params {:site "orchard" :max 10}}]
+                               [socket request])
+                      {"id" "req-19" "status" "pending"})]
+          (with-redefs [sut/socket-call! call!
+                        config/resolved-slice (constantly "https://approve.example:8443")]
+            (let [submit! (call-with-keys as-key (:handler (sut/request-tool {:socket-path "/fixture/vault.sock"})))]
+              (should= "Invalid Vault request" (submit! {"action" "login" "site" "orchard" "proof" "unexpected"}))
+              (should= (str "{\"id\":\"req-19\",\"status\":\"pending\","
+                            "\"approve\":\"https://approve.example:8443/approval/req-19\"}")
+                       (submit! {"action" "checkout" "site" "orchard" "max" 10}))))))
 
-  (it "sends a login with nil max to the broker without max"
-    (let [call! (fn [_ message]
-                  (should= {:op "request" :action "login" :params {:site "fixture"}} message)
-                  {"status" "approved"})]
-      (with-redefs [sut/socket-call! call!]
-        (let [submit! (:handler (sut/request-tool {}))]
-          (should= "{\"status\":\"approved\"}" (submit! {"action" "login" "site" "fixture" "max" nil}))))))
+      (it "ignores any max on a login and never sends it to the broker"
+        (let [call! (fn [_ message]
+                      (should= {:op "request" :action "login" :params {:site "fixture"}} message)
+                      {"status" "approved"})]
+          (with-redefs [sut/socket-call! call!]
+            (let [submit! (call-with-keys as-key (:handler (sut/request-tool {})))
+                  login {"action" "login" "site" "fixture"}
+                  values [nil "" 1 false {:fixture "unused"}]]
+              (should= (repeat (count values) "{\"status\":\"approved\"}")
+                       (mapv #(submit! (assoc login "max" %)) values))))))
 
-  (it "says max belongs to checkout when login carries a non-nil max"
+      (it "names required request arguments that are missing, nil, or blank"
+        (with-redefs [sut/socket-call! (fn [& _] (throw (AssertionError. "unexpected broker call")))]
+          (let [submit! (call-with-keys as-key (:handler (sut/request-tool {})))]
+            (doseq [[field args] [["action" {"site" "fixture"}]
+                                  ["site" {"action" "login"}]
+                                  ["max" {"action" "checkout" "site" "fixture"}]]]
+              (should= (repeat 3 (str "Vault request requires " field))
+                       (mapv submit! [args (assoc args field nil) (assoc args field " \n")]))))))
+
+      (it "adds no link to an already approved request"
+        (with-redefs [sut/socket-call! (constantly {"id" "req-19" "status" "approved"})
+                      config/resolved-slice (constantly "https://approve.example:8443")]
+          (should= "{\"id\":\"req-19\",\"status\":\"approved\"}"
+                   ((call-with-keys as-key (:handler (sut/request-tool {}))) {"action" "login" "site" "orchard"}))))
+
+      (it "does not link to an untrusted origin or use an invalid ID as a path"
+        (let [submit! (call-with-keys as-key (:handler (sut/request-tool {})))
+              args {"action" "login" "site" "orchard"}]
+          (with-redefs [sut/socket-call! (constantly {"id" "req-19" "status" "pending"})
+                        config/resolved-slice (constantly "https://approve.example:8443/other")]
+            (should= "{\"id\":\"req-19\",\"status\":\"pending\"}" (submit! args)))
+          (with-redefs [sut/socket-call! (constantly {"id" "../req-19" "status" "pending"})
+                        config/resolved-slice (constantly "https://approve.example:8443")]
+            (should= "{\"id\":\"../req-19\",\"status\":\"pending\"}" (submit! args)))))))
+
+  (it "refuses checkout unless max is a positive whole number in either key form"
     (with-redefs [sut/socket-call! (fn [& _] (throw (AssertionError. "unexpected broker call")))]
       (let [submit! (:handler (sut/request-tool {}))
-            login {"action" "login" "site" "fixture"}]
-        (should= ["Vault max belongs to checkout" "Vault max belongs to checkout"]
-                 (mapv #(submit! (assoc login "max" %)) [25 ""])))))
+            checkout {"action" "checkout" "site" "fixture"}]
+        (doseq [as-key [identity keyword]]
+          (should= (repeat 5 "Invalid Vault request")
+                   (mapv #(submit! (update-keys (assoc checkout "max" %) as-key)) [0 -1 1.5 "1" true]))))))
 
-  (it "names required request arguments that are missing, nil, or blank"
+  (it "rejects an unknown status argument rather than ignoring it"
     (with-redefs [sut/socket-call! (fn [& _] (throw (AssertionError. "unexpected broker call")))]
-      (let [submit! (:handler (sut/request-tool {}))]
-        (doseq [[field args] [["action" {"site" "fixture"}]
-                              ["site" {"action" "login"}]
-                              ["max" {"action" "checkout" "site" "fixture"}]]]
-          (should= (repeat 3 (str "Vault request requires " field))
-                   (mapv submit! [args (assoc args field nil) (assoc args field " \n")]))))))
+      (let [status! (:handler (sut/status-tool {}))]
+        (doseq [as-key [identity keyword]]
+          (should= "Invalid Vault status request"
+                   (status! (update-keys {"id" "req-19" "extra" "fixture-marker"} as-key)))))))
 
-  (it "adds no link to an already approved request"
-    (with-redefs [sut/socket-call! (constantly {"id" "req-19" "status" "approved"})
-                  config/resolved-slice (constantly "https://approve.example:8443")]
-      (should= "{\"id\":\"req-19\",\"status\":\"approved\"}"
-               ((:handler (sut/request-tool {})) {"action" "login" "site" "orchard"}))))
-
-  (it "does not link to an untrusted origin or use an invalid ID as a path"
-    (let [submit! (:handler (sut/request-tool {}))
-          args {"action" "login" "site" "orchard"}]
-      (with-redefs [sut/socket-call! (constantly {"id" "req-19" "status" "pending"})
-                    config/resolved-slice (constantly "https://approve.example:8443/other")]
-        (should-not-contain "approve" (submit! args)))
-      (with-redefs [sut/socket-call! (constantly {"id" "../req-19" "status" "pending"})
-                    config/resolved-slice (constantly "https://approve.example:8443")]
-        (should-not-contain "approve" (submit! args)))))
+  (it "does not treat an unknown qualified keyword as a status ID or host key"
+    (with-redefs [sut/socket-call! (fn [& _] (throw (AssertionError. "unexpected broker call")))]
+      (let [status! (:handler (sut/status-tool {}))]
+        (should= "Invalid Vault status request" (status! {:fixture/id "req-19"}))
+        (should= "Invalid Vault status request" (status! {"id" "req-19" :fixture/state_dir "fixture-marker"})))))
 
   (it "does not launch the terminal command with any extra argument"
     (with-redefs [sut/launch! (fn [& _] (throw (AssertionError. "unexpected launch")))]

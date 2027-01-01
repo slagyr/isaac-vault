@@ -91,11 +91,31 @@
       (json/generate-string (cond-> reply link (assoc "approve" link))))
     (catch Exception _ "Vault broker unavailable")))
 
+(def HOST_ARGS ["session_key" "caller_crew" "turn_cwd" "request_id" "progress!" "crew" "state_dir"])
+
+(defn- with-tool-args [handler]
+  (fn [args]
+    ;; Check for collisions before dropping host metadata or operation-specific unused fields.
+    (let [normalized (reduce-kv (fn [result key value]
+                                  ;; Keep keyword namespaces so unknown names stay unknown.
+                                  (let [field (if (keyword? key) (subs (str key) 1) key)]
+                                    (if (contains? result field)
+                                      (reduced nil)
+                                      (assoc result field value))))
+                                {} args)]
+      (if normalized
+        (handler (apply dissoc normalized HOST_ARGS))
+        "Duplicate Vault argument"))))
+
 (defn status-tool [{:keys [socket-path] :or {socket-path DEFAULT_SOCKET}}]
   {:description "Read the broker status of a Vault request; cannot approve or run it."
    :parameters {:type "object" :properties {"id" {:type "string"}} :required ["id"] :additionalProperties false}
-   :handler (fn [{:strs [id]}]
-              (if (request-id? id) (tool-call socket-path {:op "status" :id id}) "Invalid Vault request ID"))})
+   :handler (with-tool-args
+              (fn [{:strs [id] :as args}]
+                (cond
+                  (some #(not= "id" %) (keys args)) "Invalid Vault status request"
+                  (request-id? id) (tool-call socket-path {:op "status" :id id})
+                  :else "Invalid Vault request ID")))})
 
 (defn- empty-arg? [value]
   (or (nil? value) (and (string? value) (str/blank? value))))
@@ -107,10 +127,9 @@
   (let [login?   (= "login" action)
         required (cond-> ["action" "site"] (= "checkout" action) (conj "max"))
         missing  (missing-arg args required)
-        args     (cond-> args (and login? (nil? max)) (dissoc "max"))]
+        args     (cond-> args login? (dissoc "max"))]
     (cond
       missing {:error (str "Vault request requires " missing)}
-      (and login? (some? max)) {:error "Vault max belongs to checkout"}
       (and (= (set required) (set (keys args))) (string? site) (re-matches #"[a-z0-9][a-z0-9-]{0,63}" site))
       (case action
         "login" {:op "request" :action action :params {:site site}}
@@ -121,12 +140,11 @@
   {:description "Request a Vault login or checkout on a configured site. Checkout requires max in whole dollars."
    :parameters {:type "object" :properties {"action" {:type "string" :enum ["login" "checkout"]}
                                             "site" {:type "string"}
-                                            "max" {:type "integer" :minimum 1}}
+                                            "max" {:type "integer" :minimum 1
+                                                   :description "Only for checkout; omit for login."}}
                 :required ["action" "site"] :additionalProperties false}
-   :handler (fn [args]
-              ;; Strip only Isaac's reserved metadata before checking the exact request shape.
-              (let [args (dissoc args "session_key" "caller_crew" "turn_cwd" "request_id" "progress!" "crew" "state_dir"
-                                     :session_key :caller_crew :turn_cwd :request_id :progress! :crew :state_dir)]
+   :handler (with-tool-args
+              (fn [args]
                 (if-let [{:keys [error] :as message} (request-message args)]
                   (or error (tool-call socket-path message))
                   "Invalid Vault request")))})
@@ -200,11 +218,11 @@
                      "the file; delete it once loaded. The sign-in expires five minutes after approval.")
    :parameters {:type "object" :required ["id" "op"] :additionalProperties false
                 :properties {"id" {:type "string"} "op" {:type "string" :enum ["look" "click" "type" "fill" "finish"]}
-                             "on" {:anyOf [{:type "string"} {:type "integer" :minimum 1}]}
-                             "with" {:type "string"}}}
-   :handler (fn [args]
-              (let [args (dissoc args "session_key" "caller_crew" "turn_cwd" "request_id" "progress!" "crew" "state_dir"
-                                 :session_key :caller_crew :turn_cwd :request_id :progress! :crew :state_dir)]
+                             "on" {:anyOf [{:type "string"} {:type "integer" :minimum 1}]
+                                   :description "Only for click, type and fill; otherwise omit."}
+                             "with" {:type "string" :description "Only for type and fill; otherwise omit."}}}
+   :handler (with-tool-args
+              (fn [args]
                 (if-let [{:keys [error] :as message} (sign-in-message args)]
                   (or error (sign-in-call socket-path message))
                   "Invalid Vault sign-in command")))})
