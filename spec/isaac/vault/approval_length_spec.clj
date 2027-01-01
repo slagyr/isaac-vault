@@ -95,6 +95,16 @@
           (should-contain "&lt;b&gt;crew &amp; co&lt;/b&gt;" body)
           (should-not-contain "<b>crew" body)))))
 
+  (it "shows a checkout amount and describes unlisted API calls without repeating the site"
+    (let [policy {["checkout" "orchard"] (assoc (dissoc POLICY :lease-seconds) :tier :per-use)
+                   ["call" "orchard"] (assoc POLICY :header "X-Api-Key")}]
+      (with-open [service (broker/open! (assoc @service :policy policy :db-path ":memory:"
+                                                       :approval-origin ORIGIN :credentials [(:registration @phone)]))]
+        (doseq [[action params may] [["checkout" {:max 50} "At most $50"] ["call" {} "Make API calls"]]]
+          (let [id (:id (broker/request! service action (assoc params :site "orchard")))
+                html (last (http service "GET" (str "/approval/" id) nil nil))]
+            (should-contain (str "<dt>May</dt><dd>" may "</dd>") html))))))
+
   (it "loads a pre-upgrade grant with the original expiry and no length field"
     ;; v1 approval envelope and storage shape; no dependency on the new request builder.
     (let [now (.toEpochMilli NOW)

@@ -103,7 +103,7 @@ async function snapshot() {
 async function capture(page, engine, name) {
   if (!SCREENSHOTS) return;
   await mkdir(SCREENSHOTS, {recursive: true});
-  for (const [device, viewport] of Object.entries({phone: {width: 320, height: 760}, desktop: {width: 1100, height: 760}})) {
+  for (const [device, viewport] of Object.entries({phone: {width: 320, height: 700}, desktop: {width: 1100, height: 760}})) {
     await page.setViewportSize(viewport);
     for (const colorScheme of ['light', 'dark']) {
       await page.emulateMedia({colorScheme});
@@ -111,6 +111,38 @@ async function capture(page, engine, name) {
       await page.screenshot({path: join(SCREENSHOTS, `${engine}-${name}-${device}-${colorScheme}.png`), fullPage: true});
     }
   }
+}
+
+async function actionsClearOfTabs(page) {
+  const tabs = await page.getByRole('navigation', {name: 'Vault'}).boundingBox();
+  for (const id of ['#approve', '#deny']) {
+    const box = await page.locator(id).boundingBox();
+    assert.ok(box.y >= 0 && box.y + box.height <= tabs.y, `${id} must be fully above the tabs`);
+  }
+}
+
+for (const engine of [chromium, webkit]) {
+  test(`${engine.name()} keeps the approval buttons reachable on a 320 × 700 phone`, async () => {
+    await withBrowser(engine, async (_, page) => {
+      await page.setViewportSize({width: 320, height: 700});
+      await page.goto(`${origin}/approval/${ids[0]}`);
+      assert.equal(await page.getByRole('radio').count(), 3);
+      await actionsClearOfTabs(page);
+      assert.equal(await page.locator('dd').allTextContents().then(facts => facts[0]), 'Bibelot');
+      assert.equal(await page.getByText('Sign in', {exact: true}).count(), 2);
+      assert.equal(await page.getByText(/Site maximum:/).count(), 0);
+
+      await page.goto(`${origin}/approval/${ids[4]}`);
+      assert.equal(await page.getByRole('radio').count(), 5);
+      const list = page.getByRole('list');
+      assert.deepEqual(await list.getByRole('listitem').allTextContents(), [
+        'PATCH /api/tasks', 'GET /api/rows', 'GET /api/crops', 'GET /api/team', 'GET /api/tags', 'and 1 more',
+      ]);
+      await page.locator('#deny').evaluate(node => node.scrollIntoView({block: 'end'}));
+      await actionsClearOfTabs(page);
+      if (engine === webkit) await capture(page, 'webkit', 'choose-calls');
+    });
+  });
 }
 
 test('Chromium enrolls a virtual passkey, approves with it, and denies a separate request', async () => {

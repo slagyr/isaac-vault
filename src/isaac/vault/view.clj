@@ -122,21 +122,21 @@
    :denied    [:cross "Request denied."]})
 
 (defn request-page [{:keys [request state waiting next-id product?] :as page}]
-  (let [{:keys [id address may duration left remaining age until asked by reported?]} request
+  (let [{:keys [id address may left remaining age until asked by summary]} request
         open? (contains? #{:open :cancelled :busy} state)]
     (document (assoc page :tab :waiting :title "Request")
       [:a {:class "back" :href "/"} (icon :back) "Waiting"]
-      [:form {:class (str "tag request " (name state)) :method "post" :data-request (when (and product? open?) id)}
+      [:form {:class (str "tag request " (name state)) :method "post" :aria-label summary
+               :data-request (when (and product? open?) id)}
        (tag-head request)
        (if (= :approved state)
          [:div {:class "done" :role "status"} [:span {:class "seal"} (icon :check)] [:p {:class "big"} "Approved"] [:p until]]
          [:div
-          (facts [["Asked by" (when by [:span by (when reported? " (as reported by Isaac)")])]
+          (facts [["Asked by" by]
                   ["When" [:span [:span {:data-age (when open? age)} asked]
                            (when open? [:span ", " [:span {:data-left remaining} (str left " left")]])]]
                   ["Goes to" address] ["May" may]])
-          (when open? (lengths request))
-          (when (and open? duration) [:p {:class "detail"} "Site maximum: " duration])])
+          (when open? (lengths request))])
        (when-let [[k text] (NOTICE state)] [:p {:class (str "notice " (name state)) :role "status"} (icon k) text])
        (when open?
          [:div {:class "actions" :data-request-actions product?}

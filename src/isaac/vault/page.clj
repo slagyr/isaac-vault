@@ -32,6 +32,17 @@
     (approval/duration-text (:lease-seconds policy))
     (some (fn [[id label]] (when (= id choice) label)) length/OPTIONS)))
 
+(defn- may-do [action params policy]
+  (case action
+    "login" "Sign in"
+    "checkout" (str "At most $" (:max params))
+    "call" (if-let [rules (:allowed-calls policy)]
+             (let [more (- (count rules) 5)]
+               [:ul {:class "call-rules" :role "list"}
+                (for [[method path] (take 5 rules)] [:li (str method " " path)])
+                (when (pos? more) [:li (str "and " more " more")])])
+             "Make API calls")))
+
 (defn- request-data [now {:keys [id action params policy expires created-at requested-length crew] :as row}]
   (let [default (length/default-option policy)
         age (- now created-at)
@@ -39,12 +50,11 @@
         label #(length-label policy %)
         choices (keep (fn [[id text]] (when (length/allowed? policy id) [id text])) length/OPTIONS)]
     {:id id :action action :site (:site params) :summary (request/summary row)
-     :address (.getAuthority (URI. (:pin policy))) :may (request/summary row)
+     :address (.getAuthority (URI. (:pin policy))) :may (may-do action params policy)
      :left (brief remaining) :remaining remaining :age age :asked (if (< age 60000) "just now" (str (brief age) " ago"))
      :by (or crew "An agent") :reported? (some? crew)
      :length (or requested-length default) :length-label (label (or requested-length default))
      :choices (cond-> (vec choices) (= "policy" default) (conj [default (label default)]))
-     :duration (approval/passkey-duration policy)
      :until (case (:tier (length/effective-policy policy (:length row)))
               :per-use "This once" :standing "Until you end it" :lease (str "For " (label (or (:length row) default))))}))
 
