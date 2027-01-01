@@ -27,4 +27,14 @@
   (it "does not accept a code reference that requests the seed"
     (should-throw clojure.lang.ExceptionInfo "invalid vault references"
                   (sut/vault {"fruit-login" {:one-time-code "op://private/fruit/code?attribute=otpseed"}} identity)))
+
+  (it "never includes a call key in an unscoped credential read for a browser executor"
+    (let [seen (atom [])
+          vault (sut/vault {"mixed-alias" {:password "op://safe/item/password" :key "op://safe/item/key"}}
+                           (fn [fields _]
+                             (swap! seen conj (set (keys fields)))
+                             (select-keys {:password {:value "fixture-password"} :key {:value "fixture-key"}} (keys fields))))]
+      (should= {:password "fixture-password"} (vault "mixed-alias"))
+      (should= {:key "fixture-key"} (vault "mixed-alias" [:key]))
+      (should= [#{:password} #{:key}] @seen)))
   )

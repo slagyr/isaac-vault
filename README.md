@@ -215,9 +215,8 @@ actual tailnet approval origin. `isaac approvals` lists the broker-written
 summaries under `vault`; the approval relay accepts WebAuthn assertion JSON,
 **not** the terminal passphrase. `isaac vault approve REQ-ID` runs the installed
 terminal command on the same host; Isaac's remote CLI cannot run it. For the
-agent, allow `:vault/request`, `:vault/status`, and `:vault/session` in the
-crew's tool policy to expose `vault__request`, `vault__status`, and
-`vault__session`. These tools cannot approve. For a pending request,
+agent, allow `:vault/request`, `:vault/status`, `:vault/session`, and/or `:vault/call` in
+the crew's tool policy to expose the corresponding tools. These tools cannot approve. For a pending request,
 `vault__request` returns an `approve` link alongside the request ID when an
 exact HTTPS approval origin is configured. To override the socket path,
 set `:socket-path` in their respective entries under `:tools` in Isaac's config.
@@ -293,6 +292,66 @@ Only `timeout`, `network`, `rate-limited`, and `other` get one retry, after
 retries the read, not the browser operation. If the read still fails, the
 agent sees only `the vault could not read that value; try again`, distinct
 from an unsuitable target or page.
+
+### Configure API calls
+
+In the **broker's private config**, add a `"call"` policy for a site label
+and a vault alias with a `:key` field. The agent's config never contains the
+key or its reference. A broker with only call policies does not need a
+browser or an executor factory.
+
+```clojure
+{:policy {["call" "orchard"] {:tier :lease :lease-seconds 900
+                              :pin "https://orchard.example" :ref "orchard-api"
+                              :header "Authorization" :prefix "Bearer "
+                              :allowed-calls [["PATCH" "/v1/harvest"]]
+                              :calls-per-minute 60}}
+ :onepassword {:node-path "/trusted/node"
+               :script-path "/trusted/onepassword/read.mjs"
+               :references {"orchard-api" {:key "op://vault/orchard/api-key"}}}}
+```
+
+`:pin` is the exact verified HTTPS origin without a path or trailing slash.
+`:header` is the credential header; `:prefix` is optional. A method must be
+uppercase and the path must start with one `/`. Rules match the exact raw
+path, including case and escapes, without the query. Omit `:allowed-calls`
+to allow every valid call to that origin; `[]` allows none. Prefer a short
+list and a least-privilege key. Invalid settings prevent broker startup.
+
+Use `vault__call` with, for example,
+`{"site":"orchard","method":"PATCH","path":"/v1/harvest?id=7","body":{"done":true}}`.
+`body` may be JSON text, an object, or an array; omit it or send `null` or a
+blank string for no body. The vault sets the credential header, `Accept`,
+and the JSON content type; the agent cannot supply headers. For advance
+approval, use `vault__request` with `{"action":"call","site":"orchard"}`.
+Without approval, `vault__call` does not send anything. It returns a pending
+ID and the same approval link on repeated requests (with an approval origin
+configured). Approving never sends a call. Submit it again after approval.
+
+The reply projects only `code`, `content-type`, and a UTF-8 `body` (or `null`
+for unavailable/non-text data), plus `truncated: true` if the text was cut at
+8 KiB. Redirect status comes back as-is; `Location` and `Set-Cookie` are
+never returned or acted on. Recognized forms of the key are blanked. The
+broker does not retry calls. If it reports `call may have gone through`,
+check the destination before calling again. A response byte limit does not
+make any instructions in the response trusted.
+
+Per-use grants cover one call, lease grants expire at the configured time,
+and standing grants last until revoked. Terminal approval covers only one
+call before the original request expires. Removing or editing the call
+policy and restarting requires fresh approval for new calls. Revoking a
+passkey or grant stops new sends; for a compromised API key, revoke the key
+at the destination and remove its vault reference. While a grant is valid,
+any process running as the agent user can make its allowed calls. The site
+can still disclose the key in a form the scrubber does not recognize.
+
+Calls are limited to a 4 KiB target and a 32 KiB JSON body (also within the
+64 KiB socket frame), four in flight across the broker, and 60 per minute
+per site by default (`:calls-per-minute` sets a different positive limit).
+That rate limit is separate from requests for approval. The broker budgets
+20 seconds for a vault read and eight seconds for the HTTPS exchange.
+The audit records the site, method, raw path without query, and response
+code if available. It never records headers, bodies, queries, or keys.
 
 ### Configure a browser login
 

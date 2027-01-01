@@ -1,6 +1,7 @@
 (ns isaac.vault.config
   (:require [clojure.edn :as edn]
             [clojure.string :as str]
+            [isaac.vault.broker :as broker]
             [isaac.vault.browser :as browser]
             [isaac.vault.integrity :as integrity]
             [isaac.vault.json :as json]
@@ -40,13 +41,26 @@
     (throw (ex-info "invalid executor factory" {})))
   ((requiring-resolve factory)))
 
+(defn- call-reference? [references [[action _] {:keys [ref]}]]
+  (or (not= "call" action)
+      (let [fields (get references ref)
+            value (:key fields)]
+        (and (string? value) (boolean (re-matches #"op://[^\r\n]+" value))))))
+
 (defn load! [file]
-  (let [{:keys [mac-key-file token-file onepassword executor-factory browser] :as cfg} (read-config! file)
-        resolver (onepassword/sdk-resolver onepassword #(str/trim (read-private! token-file)))]
+  (let [{:keys [mac-key-file token-file onepassword executor-factory browser policy] :as cfg} (read-config! file)
+        references (:references onepassword)]
+    (when-not (and (map? policy) (every? broker/valid-policy? policy)
+                   (every? #(call-reference? references %) policy))
+      (throw (ex-info "invalid broker configuration" {})))
     (when (and executor-factory browser) (throw (ex-info "choose one executor" {})))
-    (-> (dissoc cfg :onepassword :mac-key-file :token-file :executor-factory :browser)
-        (assoc :mac-key (integrity/decode (str/trim (read-private! mac-key-file)))
-               :vault (onepassword/vault (:references onepassword) resolver)
-               :executor (if browser
-                           (browser/executor (assoc browser :private-root (str (.getParent (.toAbsolutePath (Path/of ^String file (make-array String 0)))))))
-                           (executor! executor-factory))))))
+    (let [resolver (onepassword/sdk-resolver onepassword #(str/trim (read-private! token-file)))]
+      (-> (dissoc cfg :onepassword :mac-key-file :token-file :executor-factory :browser :call-transport)
+          (assoc :mac-key (integrity/decode (str/trim (read-private! mac-key-file)))
+                 :vault (onepassword/vault references resolver)
+                 :executor (cond
+                             browser
+                             (let [config-path (Path/of ^String file (make-array String 0))
+                                   root (.getParent (.toAbsolutePath config-path))]
+                               (browser/executor (assoc browser :private-root (str root))))
+                             executor-factory (executor! executor-factory)))))))

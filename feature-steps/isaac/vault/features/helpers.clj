@@ -45,12 +45,16 @@
 (defn vault! [table]
   (g/assoc! :vault (into {} (map (juxt :ref #(dissoc % :ref))) (records table))))
 
+(defn- lease-seconds [lease]
+  (when-let [[_ n unit] (re-matches #"([0-9]+)([md])" (or lease ""))]
+    (* (parse-long n) ({"m" 60 "d" 86400} unit))))
+
 (defn policy! [table]
   (g/assoc! :policy
             (into {} (for [{:keys [action site tier lease]} (records table)]
                        [[action site]
                         (cond-> {:tier (keyword tier) :pin (g/get-in [:vault site :origin]) :ref site}
-                          (not-empty lease) (assoc :lease-seconds (* 60 (parse-long (str/replace lease #"m$" "")))))]))))
+                          (not-empty lease) (assoc :lease-seconds (lease-seconds lease)))]))))
 
 (defn register! [label]
   (cond
@@ -70,6 +74,7 @@
           working (.toRealPath working (make-array java.nio.file.LinkOption 0))
           clock (g/get :clock)
           real? (g/get :real-browser?)
+          calls? (g/get :call-transport)
           vault (g/get :vault)
           redirects (atom {}) fills (atom []) seqno (atom 0)
           passphrase-file (.resolve working "terminal-passphrase")]
@@ -79,11 +84,12 @@
                           :clock #(deref clock) :approval-origin (g/get :origin)
                           :credentials (mapv :registration (vals (g/get :keys)))
                           :policy (g/get :policy)
-                          :vault (if real? (fn [ref fields] (select-keys (vault ref) fields)) vault)
+                          :vault (if (or real? calls?) (fn [ref fields] (select-keys (vault ref) fields)) vault)
                           :mac-key (byte-array 32)
                           :executor (if real? (browser-fixture/executor working) (browser redirects fills))
                           :issue-handle! #(str "s-" (swap! seqno inc))}
-                         (when real? {:socket-path (str (.resolve working "a.sock"))
+                         (when calls? {:call-transport calls?})
+                         (when (or real? calls?) {:socket-path (str (.resolve working "a.sock"))
                                       :client-port 0 :agent-user (System/getProperty "user.name")})))))
   (let [opts (g/get :options)]
     (if (:socket-path opts)
@@ -266,7 +272,13 @@
 
 (defn verify-audit! [] (g/assoc! :verification (store/verify-audit (:conn (g/get :broker)) nil)))
 
-(defn agent-response [table] (g/should= (kv table) (g/get :agent)))
+(defn agent-response [table]
+  (let [expected (kv table)
+        response (g/get :agent)]
+    (if (contains? expected :code)
+      ;; Response tables are text; call codes are integers and the response also carries its content type.
+      (g/should= (update expected :code parse-long) (select-keys response (keys expected)))
+      (g/should= expected response))))
 (defn client-response [expected] (g/should= expected (g/get :client)))
 (defn client-records [table] (g/should= (records table) (g/get :client)))
 (defn status [id table]

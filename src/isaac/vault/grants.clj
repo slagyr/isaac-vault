@@ -44,7 +44,7 @@
         row {:id id :action action :site site :state state :body body :tag (tag key id action site state body)}]
     (store/execute! tx ["INSERT INTO grants (id,action,site,state,body,tag) VALUES (?,?,?,?,?,?)"
                        id action site state body (:tag row)])
-    (if (= :per-use (:tier policy)) (change-state! tx key row "spent") true)))
+    (if (and (= :per-use (:tier policy)) (not= "call" action)) (change-state! tx key row "spent") true)))
 
 (defn- verify-grant [verifier {:keys [id action site body]}]
   (try
@@ -60,16 +60,29 @@
         grant))
     (catch Exception _ nil)))
 
-(defn reusable! [tx key verifier {:keys [id action params policy]} now]
+(defn- eligible [tx key verifier {:keys [id action params policy]} now rows]
   (some (fn [row]
           (if-let [grant (and (matches-tag? key row) (verify-grant verifier row))]
-            (and (= policy (get-in grant [:envelope :policy]))
-                 (= params (get-in grant [:envelope :params]))
-                 (<= (:granted-at grant) now) (< now (:expires-at grant))
-                 (if (= :per-use (:tier policy)) (change-state! tx key row "spent") true))
-            (do (store/audit! tx {:event :grant/invalid :id id :reason "bad-signature"}) false)))
-        (store/query tx [(str "SELECT * FROM grants WHERE action = ? AND site = ? AND state = 'active' "
-                              "ORDER BY rowid DESC") action (:site params)])))
+            (when (and (= policy (get-in grant [:envelope :policy]))
+                       (= params (get-in grant [:envelope :params]))
+                       (<= (:granted-at grant) now) (< now (:expires-at grant)))
+              row)
+            (do (store/audit! tx (cond-> {:event :grant/invalid :reason "bad-signature"} id (assoc :id id))) nil)))
+        rows))
+
+(defn active! [tx key verifier {:keys [action params] :as intent} now]
+  (eligible tx key verifier intent now
+            (store/query tx [(str "SELECT * FROM grants WHERE action = ? AND site = ? AND state = 'active' "
+                                  "ORDER BY rowid DESC") action (:site params)])))
+
+(defn reusable! [tx key verifier {:keys [policy] :as intent} now]
+  (when-let [row (active! tx key verifier intent now)]
+    (if (= :per-use (:tier policy)) (change-state! tx key row "spent") true)))
+
+(defn claim-call! [tx key verifier {:keys [policy] :as intent} now id]
+  (when-let [row (eligible tx key verifier intent now
+                           (store/query tx ["SELECT * FROM grants WHERE id = ? AND state = 'active'" id]))]
+    (if (= :per-use (:tier policy)) (change-state! tx key row "spent") true)))
 
 (defn revoke! [tx key id]
   (when-let [row (first (store/query tx ["SELECT * FROM grants WHERE id = ? AND state = 'active'" id]))]

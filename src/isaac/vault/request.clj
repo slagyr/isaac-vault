@@ -9,7 +9,7 @@
 
 (def SITE {:type :string :validate site?})
 (def LIMIT {:type :long :validate #(and (int? %) (pos? %))})
-(def ACTIONS {"login" {:site SITE} "checkout" {:site SITE :max LIMIT}})
+(def ACTIONS {"login" {:site SITE} "call" {:site SITE} "checkout" {:site SITE :max LIMIT}})
 
 (defn validate [action params]
   (if-let [spec (get ACTIONS action)]
@@ -22,4 +22,5 @@
 (defn summary [{:keys [action params]}]
   (case action
     "login" (str "log in to " (:site params))
+    "call" (str "make calls to " (:site params))
     "checkout" (str "checkout on " (:site params) ", at most $" (:max params))))
