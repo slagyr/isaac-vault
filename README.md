@@ -345,6 +345,13 @@ at the destination and remove its vault reference. While a grant is valid,
 any process running as the agent user can make its allowed calls. The site
 can still disclose the key in a form the scrubber does not recognize.
 
+The broker keeps successfully read fields in memory for at most one hour
+from the read, without extending the hour on reuse. One-time codes are always
+read afresh. A site's HTTP 401 drops the key and is returned without retrying
+the call; the next authorized call reads the key again. See the
+[threat model](THREAT_MODEL.md) for other eviction rules and
+memory limits.
+
 Calls are limited to a 4 KiB target and a 32 KiB JSON body (also within the
 64 KiB socket frame), four in flight across the broker, and 60 per minute
 per site by default (`:calls-per-minute` sets a different positive limit).

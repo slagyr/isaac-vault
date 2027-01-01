@@ -2,6 +2,7 @@
   (:require [isaac.vault.api :as api]
             [isaac.vault.authenticator :as auth]
             [isaac.vault.broker :as sut]
+            [isaac.vault.call-http :as http]
             [isaac.vault.https-fixture :as https]
             [isaac.vault.integrity :as integrity]
             [isaac.vault.enrollment :as enrollment]
@@ -156,30 +157,31 @@
           (should= 1 @hits)))))
 
   (it "admits no more than four calls at once and frees slots after a reply"
-    (let [hold (promise) read-count (atom 0) full (promise)
-          {:keys [origin service]} (https/start! #(https/send! % 200 {} "ok"))
-          options (assoc @options :policy {["call" "orchard"] (assoc POLICY :pin origin)}
-                         :call-transport {:ssl (https/trust)}
-                         :vault (fn [_ _] (when (= 4 (swap! read-count inc)) (deliver full true))
-                                  (deref hold 4000 nil) {:key "sample-credential"}))]
-      (with-open [_ service broker (sut/open! options)]
-        (invoke! broker {})
-        (approve! broker @phone "req-1")
-        (let [running (vec (repeatedly 4 #(future (invoke! broker {}))))]
-          (try
-            (should= true (deref full 3000 false))
-            (should= {:error "calls busy"} (invoke! broker {}))
-            (finally (deliver hold true)))
-          (should= [200 200 200 200] (mapv #(:code (deref % 4000 nil)) running))
-          (should= 200 (:code (invoke! broker {})))))))
+    (let [hold (promise) send-count (atom 0) full (promise)]
+      (with-redefs [http/send! (fn [_ _ _ authorize! _]
+                                 (when (authorize!)
+                                   (when (= 4 (swap! send-count inc)) (deliver full true))
+                                   (deref hold 4000 nil)
+                                   {:code 200}))]
+        (with-open [broker (sut/open! @options)]
+          (invoke! broker {})
+          (approve! broker @phone "req-1")
+          (let [running (vec (repeatedly 4 #(future (invoke! broker {}))))]
+            (try
+              (should= true (deref full 3000 false))
+              (should= {:error "calls busy"} (invoke! broker {}))
+              (finally (deliver hold true)))
+            (should= [200 200 200 200] (mapv #(:code (deref % 4000 nil)) running))
+            (should= 200 (:code (invoke! broker {})))
+            (should= 1 (count @@reads)))))))
 
-  (it "stops when the vault value is revoked and never exposes a failing reader's diagnostic"
+  (it "stops when an expired value cannot be refreshed and never exposes a failing reader's diagnostic"
     (let [value (atom {:key "sample-credential"})
           hits (atom 0)
           errors (java.io.ByteArrayOutputStream.)
           err System/err
           {:keys [origin service]} (https/start! #(do (swap! hits inc) (https/send! % 200 {} "ok")))
-          opts (assoc @options :policy {["call" "orchard"] (assoc POLICY :pin origin)}
+          opts (assoc @options :policy {["call" "orchard"] (assoc POLICY :pin origin :lease-seconds 7200)}
                       :call-transport {:ssl (https/trust)}
                       :vault (fn [_ _] (or @value (throw (ex-info "sample-credential" {:secret "sample-credential"})))))]
       (with-open [_ service broker (sut/open! opts) stream (java.io.PrintStream. errors)]
@@ -187,6 +189,7 @@
         (approve! broker @phone "req-1")
         (should= 200 (:code (invoke! broker {})))
         (reset! value nil)
+        (swap! @clock #(.plusSeconds % 3600))
         (try
           (System/setErr stream)
           (should= {:error "call key unavailable"} (invoke! broker {}))

@@ -75,16 +75,22 @@
           clock (g/get :clock)
           real? (g/get :real-browser?)
           calls? (g/get :call-transport)
-          vault (g/get :vault)
+          vault (atom (g/get :vault))
+          reads (atom {})
           redirects (atom {}) fills (atom []) seqno (atom 0)
           passphrase-file (.resolve working "terminal-passphrase")]
       (when-let [initial (g/get :initial-passphrase)] (terminal/set-passphrase! passphrase-file initial))
       (g/assoc! :passphrase-file passphrase-file :working working :redirects redirects :fills fills
+                :reader-values vault :reader-counts reads
                 :options (merge (g/get :limits) {:db-path (str (.resolve working "state.db"))
                           :clock #(deref clock) :approval-origin (g/get :origin)
                           :credentials (mapv :registration (vals (g/get :keys)))
                           :policy (g/get :policy)
-                          :vault (if (or real? calls?) (fn [ref fields] (select-keys (vault ref) fields)) vault)
+                          :vault (fn
+                                   ([ref] (get @vault ref))
+                                   ([ref fields]
+                                    (swap! reads update ref (fnil inc 0))
+                                    (select-keys (get @vault ref) fields)))
                           :mac-key (byte-array 32)
                           :executor (if real? (browser-fixture/executor working) (browser redirects fills))
                           :issue-handle! #(str "s-" (swap! seqno inc))}
