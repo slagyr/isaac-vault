@@ -7,15 +7,15 @@
             [isaac.vault.json :as json]
             [isaac.vault.local-address :as sut]
             [isaac.vault.local-wire :as wire]
-            [isaac.vault.secret-cache :as cache]
             [isaac.vault.store :as store]
+            [isaac.vault.stream-http :as http]
             [speclj.core :refer :all])
   (:import (java.io BufferedInputStream Closeable EOFException IOException)
            (java.net Socket)
            (java.time Instant)
            (java.nio.charset StandardCharsets)
            (java.util HexFormat)
-           (java.util.concurrent CountDownLatch TimeUnit)))
+           (java.util.concurrent CountDownLatch Semaphore TimeUnit)))
 
 (def PASS "fixture-pass")
 (def KEY "orchard-secret")
@@ -288,17 +288,26 @@
   (it "refuses over-budget uploads before reading or sending them and releases capacity for the next caller"
     (let [options (update @options :call-transport assoc :local-upload-budget 8)]
       (with-open [service (broker/open! options) local (sut/start! service {:port 0 :passes PASSES})]
+        (let [^Semaphore budget (:upload-budget local)]
+          (approve! service @credential)
+          (with-open [peer (connect local)]
+            (upload-head! peer local "" "Content-Length: 8\r\n")
+            (should (await! #(zero? (.availablePermits budget))))
+            (should-contain "503" (request! local "/fruit/fruit" (str (authorized-headers) "Content-Length: 1\r\n")))
+            (should= [] @@recorded))
+          (should (await! #(= 8 (.availablePermits budget))))
+          (should-contain "200" (request! local "/fruit/fruit" (str (authorized-headers) "Content-Length: 1\r\n") "x"))
+          (should= ["x"] (map :body @@recorded))))))
+
+  (it "counts staged chunked data against the same budget and returns it on refusal"
+    (let [options (update @options :call-transport assoc :local-upload-budget 8)]
+      (with-open [service (broker/open! options) local (sut/start! service {:port 0 :passes PASSES})]
         (approve! service @credential)
-        (with-open [peer (connect local)]
-          (upload-head! peer local "" "Content-Length: 8\r\n")
-          (should (await! #(and (:upload-budget local) (zero? (.availablePermits ^java.util.concurrent.Semaphore
-                                                                              (:upload-budget local))))))
-          (should-contain "503" (request! local "/fruit/fruit" (str (authorized-headers) "Content-Length: 1\r\n")))
+        (let [chunked (str (authorized-headers) "Transfer-Encoding: chunked\r\n")]
+          (should-contain "503" (request! local "/fruit/fruit" chunked "8\r\n12345678\r\n1\r\n"))
           (should= [] @@recorded)
-          (.close peer))
-        (should (await! #(= 8 (.availablePermits ^java.util.concurrent.Semaphore (:upload-budget local)))))
-        (should-contain "200" (request! local "/fruit/fruit" (str (authorized-headers) "Content-Length: 1\r\n") "x"))
-        (should= ["x"] (map :body @@recorded)))))
+          (should-contain "200" (request! local "/fruit/fruit" chunked "4\r\n1234\r\n4\r\n5678\r\n0\r\n\r\n"))
+          (should= ["12345678"] (map :body @@recorded))))))
 
   (it "uses one deadline for the whole request head despite continued input"
     (let [options (update @options :call-transport assoc :local-head-ms 400)]
@@ -317,9 +326,10 @@
 
   (it "reports an expired key at the send boundary as unavailable rather than a policy denial"
     (approve! @service @credential)
-    (let [checks (atom 0) live? cache/live-ticket?]
-      (with-redefs [cache/live-ticket? (fn [& args]
-                                       (and (<= (swap! checks inc) 1) (apply live? args)))]
+    (let [clock @clock send-upstream! http/send!]
+      (with-redefs [http/send! (fn [& args]
+                                (swap! clock #(.plusSeconds % 3601))
+                                (apply send-upstream! args))]
         (should-contain "502" (request! @listener "/fruit/fruit" (authorized-headers)))))
     (should= [] @@recorded))
 

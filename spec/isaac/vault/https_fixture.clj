@@ -42,7 +42,8 @@
 
 (defn start! [handle!]
   (let [server (HttpsServer/create (InetSocketAddress. (InetAddress/getByName "127.0.0.1") 0) 0)
-        executor (Executors/newVirtualThreadPerTaskExecutor)]
+        ;; The JDK 21 HTTPS server holds a monitor during blocking TLS reads.
+        executor (Executors/newFixedThreadPool 40 (.factory (Thread/ofPlatform)))]
     (.setHttpsConfigurator server (HttpsConfigurator. (:server @tls)))
     (.setExecutor server executor)
     (.createContext server "/"
