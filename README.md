@@ -360,6 +360,49 @@ That rate limit is separate from requests for approval. The broker budgets
 The audit records the site, method, raw path without query, and response
 code if available. It never records headers, bodies, queries, or keys.
 
+### Give a same-host program a local address
+
+Add `:local-address {:port 9460 :passes {"batch" "<SHA-256 hex>"}}` to the
+broker's private config and restart the broker. Omit `:local-address` to
+leave the listener off. Make a fresh pass with `openssl rand -hex 32` (256
+random bits). To get the config value, run `printf '%s' "$pass" | openssl dgst
+-sha256` with the pass in an unexported shell variable; copy only the hex
+digest. Supply the original pass only through the program's private credential
+mechanism. Never paste it into a command line, shell history, a URL or a log.
+To withdraw a pass, remove its entry and restart.
+
+Configure the program's base URL as `http://127.0.0.1:9460/orchard` for site
+`orchard`; the program appends the service path and query normally. Send the
+pass as `Authorization: Bearer …` or as the bare value of the site's custom
+key header. Use exactly one. The pass is not the site's key, is not sent as a
+header to the site, and cannot authenticate on the Unix agent socket. The
+listener is IPv4 loopback only and does **not** check the OS user. Any process
+that can read the pass can make allowed calls while approval lasts. Do not put
+this listener behind a relay or expose it to another host.
+
+Local streaming requires a site's explicit `:allowed-calls`. It uses the same
+approval and per-site rate limit as `vault__call`. A `403` with `approval
+needed` and a request `id` means nothing was sent; submit again yourself after
+approval. `401` means the pass was missing or wrong; repeated failures get
+`429`. `503` means no stream slot is available. The listener rejects browser
+`Origin` requests, nonlocal `Host` values, upgrades and ambiguous framing. It
+forwards `Content-Type`, `Accept`, and only optional headers named under the
+site's `:forward-headers` vector (for example `["X-Format-Version"]`). It does
+not forward cookies. Response headers are limited to `Content-Type` and
+`Retry-After`, apart from the listener's own HTTP framing.
+
+Answers are streamed without a size cap; known forms of the key are blanked
+across chunk boundaries. The service must respond without content compression.
+Requests are capped at 32 MiB; budgets are five minutes of silence and one hour
+total, with up to 32 simultaneous local calls in addition to four agent calls.
+Request and response data (including prompts and answers) pass through memory.
+The broker does not follow redirects or resend a request. A `502` or a cut
+stream does not establish whether the service acted. On caller disconnect,
+revocation, expiry or broker shutdown, an in-progress answer is cut rather
+than terminated as a successful response. The witnessed audit records time,
+site, method, path without query, code, bytes and the configured pass name,
+not the pass, key, bodies, or headers.
+
 ### Configure a browser login
 
 A site's `:policy` entry pins the exact HTTPS origin and selects a vault alias.

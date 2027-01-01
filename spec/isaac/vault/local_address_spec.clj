@@ -1,13 +1,18 @@
 (ns isaac.vault.local-address-spec
-  (:require [isaac.vault.authenticator :as auth]
+  (:require [isaac.vault.api :as api]
+            [isaac.vault.authenticator :as auth]
             [isaac.vault.broker :as broker]
             [isaac.vault.https-fixture :as https]
             [isaac.vault.integrity :as integrity]
             [isaac.vault.json :as json]
             [isaac.vault.local-address :as sut]
+            [isaac.vault.local-wire :as wire]
+            [isaac.vault.store :as store]
             [speclj.core :refer :all])
   (:import (java.io Closeable)
+           (java.io BufferedInputStream)
            (java.net Socket)
+           (java.time Instant)
            (java.nio.charset StandardCharsets)
            (java.util HexFormat)))
 
@@ -29,6 +34,30 @@
     (send! socket (str "POST " target " HTTP/1.1\r\nHost: localhost:" (:port listener) "\r\n" headers "\r\n" body))
     (String. (.readAllBytes (.getInputStream socket)) StandardCharsets/UTF_8)))
 
+(defn- response-head! [in]
+  (let [head (wire/read-head! in)] (:request head)))
+
+(defn- piece! [in]
+  (let [size (Integer/parseInt (wire/line! in 16) 16)
+        bytes (.readNBytes ^java.io.InputStream in size)]
+    (wire/line! in 0)
+    (String. bytes StandardCharsets/UTF_8)))
+
+(defn- await! [f]
+  (let [end (+ (System/nanoTime) 2000000000)]
+    (loop []
+      (or (f) (when (< (System/nanoTime) end) (Thread/sleep 1) (recur))))))
+
+(defn- authorized-headers [] (str "Authorization: Bearer " PASS "\r\n"))
+
+(defn- hold-response! [exchange reached release]
+  (.sendResponseHeaders exchange 200 0)
+  (let [out (.getResponseBody exchange)]
+    (.write out (integrity/utf8 "begin!"))
+    (.flush out)
+    (deliver reached true)
+    (deref release 5000 nil)))
+
 (defn approve! [service credential]
   (let [id (:id (broker/request! service "call" {:site "fruit"}))
         challenge (get-in (json/read-json (broker/challenge-options service id)) ["publicKey" "challenge"])]
@@ -37,6 +66,9 @@
 
 (describe "The vault local address"
   (with recorded (atom []))
+  (with clock (atom (Instant/parse "2027-01-01T12:00:00Z")))
+  (with witnessed (atom []))
+  (with reads (atom 0))
   (with response (atom [200 {"Content-Type" "text/plain" "Retry-After" "9" "Set-Cookie" "private=1"} "hello"]))
   (with practice (let [recorded @recorded response @response]
                    (https/start! (fn [exchange]
@@ -44,14 +76,18 @@
                                                       :target (str (.getRequestURI exchange))
                                                       :body (slurp (.getRequestBody exchange))
                                                       :port (.getPort (.getRemoteAddress exchange))})
-                                (apply https/send! exchange @response)))))
+                                (if (fn? @response) (@response exchange) (apply https/send! exchange @response))))))
   (with credential (auth/create "fixture-approver"))
-  (with service (broker/open! {:approval-origin ORIGIN :db-path ":memory:" :mac-key (byte-array 32)
-                               :credentials [(:registration @credential)] :vault (fn [_ _] {:key KEY})
-                               :call-transport {:ssl (https/trust)}
-                               :policy {["call" "fruit"] {:tier :standing :ref "fruit" :pin (:origin @practice)
-                                                         :header "X-Api-Key" :allowed-calls [["POST" "/fruit"]]
-                                                         :forward-headers ["X-Flavor"]}}}))
+  (with options (let [clock @clock witnessed @witnessed reads @reads]
+                  {:approval-origin ORIGIN :db-path ":memory:" :mac-key (byte-array 32)
+                   :clock #(deref clock) :witness! #(swap! witnessed conj %)
+                   :credentials [(:registration @credential)]
+                   :vault (fn [_ _] (swap! reads inc) {:key KEY})
+                   :call-transport {:ssl (https/trust)}
+                   :policy {["call" "fruit"] {:tier :standing :ref "fruit" :pin (:origin @practice)
+                                             :header "X-Api-Key" :allowed-calls [["POST" "/fruit"]]
+                                             :forward-headers ["X-Flavor"]}}}))
+  (with service (broker/open! @options))
   (with listener (sut/start! @service {:port 0 :passes PASSES}))
   (after (.close ^Closeable @listener) (.close ^Closeable @service) (.close ^Closeable (:service @practice)))
 
@@ -79,4 +115,104 @@
       (should-not-contain PASS (pr-str headers))
       (should-not-contain "private=2" (pr-str headers))
       (should= "/fruit?pick=yes" target)
-      (should= "body" body))))
+      (should= "body" body)))
+
+  (it "keeps a per-use approval and its in-flight answer alive after claiming it"
+    (let [options (assoc-in @options [:policy ["call" "fruit"] :tier] :per-use)
+          reached (promise) release (promise)]
+      (reset! @response #(hold-response! % reached release))
+      (with-open [service (broker/open! options)
+                  local (sut/start! service {:port 0 :passes PASSES})
+                  peer (connect local)]
+        (approve! service @credential)
+        (send! peer (str "POST /fruit/fruit HTTP/1.1\r\nHost: localhost:" (:port local) "\r\n"
+                         (authorized-headers) "\r\n"))
+        (should= true (deref reached 3000 nil))
+        (should-contain "approval needed" (request! local "/fruit/fruit" (authorized-headers)))
+        (let [in (BufferedInputStream. (.getInputStream peer))]
+          (should-contain "200" (response-head! in))
+          (should= "begin!" (piece! in))
+          (deliver release true)
+          (should= "" (piece! in))))))
+
+  (it "shares rate limits with the agent socket call path"
+    (let [options (assoc-in @options [:policy ["call" "fruit"] :calls-per-minute] 1)]
+      (with-open [service (broker/open! options) local (sut/start! service {:port 0 :passes PASSES})]
+        (approve! service @credential)
+        (should-contain "200" (request! local "/fruit/fruit" (authorized-headers)))
+        (should= {:error "call rate limited"} (broker/call! service "fruit" {:method "POST" :path "/fruit"}))
+        (should= 1 (count @@recorded)))))
+
+  (it "does not accept a pass field on the agent socket protocol"
+    (should= api/INVALID (api/agent @service (json/write-json {:op "call" :site "fruit" :method "POST"
+                                                               :path "/fruit" :pass PASS})))
+    (should= [] (broker/pending @service)))
+
+  (it "refuses nonlocal Host and all Origin headers before asking for approval"
+    (let [good (authorized-headers)]
+      (should-contain "403" (request! @listener "/fruit/fruit" (str good "Origin: null\r\n")))
+      (with-open [peer (connect @listener)]
+        (send! peer (str "POST /fruit/fruit HTTP/1.1\r\nHost: page.example\r\n" good "\r\n"))
+        (should-contain "403" (String. (.readAllBytes (.getInputStream peer)) StandardCharsets/UTF_8))))
+    (should= [] (broker/pending @service)))
+
+  (it "throttles repeated wrong passes without asking for approval"
+    (dotimes [_ sut/WRONG_PASS_LIMIT]
+      (should-contain "401" (request! @listener "/fruit/fruit" "")))
+    (should-contain "429" (request! @listener "/fruit/fruit" ""))
+    (should-contain "approval needed" (request! @listener "/fruit/fruit" (authorized-headers))))
+
+  (it "does not call a site without a path list"
+    (with-open [service (broker/open! (update-in @options [:policy ["call" "fruit"]] dissoc :allowed-calls))
+                local (sut/start! service {:port 0 :passes PASSES})]
+      (should-contain "403" (request! local "/fruit/fruit" (authorized-headers)))
+      (should= [] (broker/pending service))))
+
+  (it "refuses ambiguous targets, framing and requests over the limit before reading or forwarding a body"
+    (doseq [target ["/fruit//fruit" "/fruit/fruit?line=%0A" "/fruit/%2e%2e/fruit"]]
+      (should-contain "403" (request! @listener target (authorized-headers))))
+    (doseq [headers ["Expect: 100-continue\r\n" "Upgrade: websocket\r\n" "Connection: upgrade\r\n"
+                     "Content-Length: 0\r\nContent-Length: 0\r\n"
+                     "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n"
+                     "Transfer-Encoding: gzip, chunked\r\n" "Content-Encoding: gzip\r\n"]]
+      (should-contain "400" (request! @listener "/fruit/fruit" (str (authorized-headers) headers))))
+    (should-contain "413" (request! @listener "/fruit/fruit" (str (authorized-headers) "Content-Length: 33554433\r\n")))
+    (should-contain "413" (request! @listener "/fruit/fruit" (str (authorized-headers) "Transfer-Encoding: chunked\r\n")
+                                    "2000001\r\n"))
+    (should= [] (broker/pending @service))
+    (should= [] @@recorded))
+
+  (it "ignores redirects, rejects encoded answers, and never resends an uncertain call"
+    (approve! @service @credential)
+    (reset! @response [302 {"Location" (str (:origin @practice) "/other")} "moved"])
+    (let [reply (request! @listener "/fruit/fruit" (authorized-headers))]
+      (should-contain "302" reply)
+      (should-not-contain "Location" reply))
+    (reset! @response [200 {"Content-Encoding" "gzip"} "no"])
+    (should-contain "502" (request! @listener "/fruit/fruit" (authorized-headers)))
+    (reset! @response (fn [_] nil))
+    (should-contain "call may have gone through" (request! @listener "/fruit/fruit" (authorized-headers)))
+    (should= (repeat 3 "/fruit") (map :target @@recorded)))
+
+  (it "reuses a warm connection, drops it on a key rejection, and does not retry the 401"
+    (approve! @service @credential)
+    (dotimes [_ 2] (should-contain "200" (request! @listener "/fruit/fruit" (authorized-headers))))
+    (should= 1 (count (distinct (map :port @@recorded))))
+    (should= 1 @@reads)
+    (reset! @response [401 {} "denied"])
+    (should-contain "401" (request! @listener "/fruit/fruit" (authorized-headers)))
+    (should= 3 (count @@recorded))
+    (reset! @response [200 {} "ok"])
+    (should-contain "200" (request! @listener "/fruit/fruit" (authorized-headers)))
+    (should= 2 (count (distinct (map :port @@recorded))))
+    (should= 2 @@reads))
+
+  (it "writes the witnessed stream audit without queries, passes, keys, bodies or headers"
+    (approve! @service @credential)
+    (request! @listener "/fruit/fruit?private-query" (authorized-headers))
+    (let [audit (await! #(let [event (last (store/audit-events (:conn @service)))]
+                            (when (= :call/streamed (:event event)) event)))]
+      (should= {:event :call/streamed :time "2027-01-01T12:00:00Z" :pass "runner" :site "fruit" :method "POST"
+                :path "/fruit" :code 200 :bytes 5} audit)
+      (should= (:seq (store/audit-head (:conn @service))) (:seq (last @@witnessed)))))
+  )

@@ -86,7 +86,7 @@
   (locking conn
     (grants/usable? conn mac-key (current-verifier broker) authorization (now-ms broker))))
 
-(defn- refresh-retention! [{:keys [conn mac-key policy requests secret-cache browser-uses] :as broker} ref]
+(defn- refresh-retention! [{:keys [conn mac-key policy requests secret-cache browser-uses stream-uses] :as broker} ref]
   (let [now (now-ms broker)
         selectors (filter #(= ref (:ref (val %))) policy)
         terminal-expiry (reduce max 0 (for [row (vals @requests)
@@ -324,7 +324,7 @@
               {:grant grant}))
         {:reply (ask-call! broker intent now)}))))
 
-(defn- claim-call! [{:keys [mac-key lock requests] :as broker} intent {:keys [id terminal?]}]
+(defn- claim-call! [{:keys [mac-key lock requests] :as broker} intent {:keys [id terminal?]} on-claim!]
   (locking lock
     (let [now (now-ms broker)
           claimed? (if terminal?
@@ -333,9 +333,11 @@
                          (swap! requests update id dissoc :terminal-call)
                          {:expires-at (:expires row)}))
                      (transaction! broker #(grants/claim-call! % mac-key (current-verifier broker) intent now id)))]
-      (when (and claimed? (or terminal? (= :per-use (get-in intent [:policy :tier]))))
-        (refresh-retention! broker (get-in intent [:policy :ref])))
-      claimed?)))
+      (when claimed?
+        (when on-claim! (on-claim! claimed?))
+        (when (or terminal? (= :per-use (get-in intent [:policy :tier])))
+          (refresh-retention! broker (get-in intent [:policy :ref])))
+        claimed?))))
 
 (defn- audit-call! [broker site {:keys [method path]} redact code]
   ;; Method and path came from the agent. Even a coincidental match must not publish a credential.
@@ -362,7 +364,7 @@
       (let [state (atom {})
             transport (merge policy (select-keys call-transport [:ssl :timeout-ms])
                              {:reject-key! #(cache/discard! secret-cache tickets)})
-            reply (call-http/send! transport call key #(claim-call! broker intent grant) state)]
+            reply (call-http/send! transport call key #(claim-call! broker intent grant nil) state)]
         (when (:sent? @state)
           (audit-call! broker (:site params) call (call-http/redactor key) (:code reply)))
         reply))))
@@ -397,14 +399,18 @@
                        :key-live? #(cache/live-ticket? secret-cache field (get tickets field))
                        :discard-key! #(cache/discard! secret-cache tickets)})))))))
 
-(defn claim-stream! [{:keys [lock stream-uses] :as broker} intent grant stop! expired-at]
-  (locking lock
-    (when-let [authorization (claim-call! broker intent grant)]
-      (vreset! expired-at (:expires-at authorization))
-      (swap! stream-uses assoc stop! {:authorization authorization})
-      true)))
+(defn claim-stream! [broker intent grant stop! expires-at]
+  (claim-call! broker intent grant
+               (fn [authorization]
+                 (vreset! expires-at (:expires-at authorization))
+                 (swap! (:stream-uses broker) assoc stop!
+                        {:authorization authorization :alias (get-in intent [:policy :ref])}))))
 
-(defn finish-stream! [{:keys [stream-uses]} stop!] (swap! stream-uses dissoc stop!))
+(defn finish-stream! [{:keys [lock stream-uses secret-cache] :as broker} stop!]
+  (locking lock
+    (let [[before _] (swap-vals! stream-uses dissoc stop!)
+          ref (get-in before [stop! :alias])]
+      (when (and ref (some #{ref} (cache/aliases secret-cache))) (refresh-retention! broker ref)))))
 
 (defn audit-stream! [broker {:keys [site method path code bytes pass]} redact]
   (try
