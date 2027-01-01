@@ -3,7 +3,12 @@
             [isaac.vault.approval :as approval]
             [isaac.vault.integrity :as integrity]
             [isaac.vault.length :as length]
-            [isaac.vault.store :as store]))
+            [isaac.vault.store :as store])
+  (:import (java.util LinkedHashMap)))
+
+(def MAX_VERIFIED_GRANTS 128)
+
+(defn verification-cache [] (LinkedHashMap. 16 0.75 true))
 
 (defn- tag [key id action site state body]
   (integrity/mac key ["grant/v1" id action site state body]))
@@ -70,9 +75,33 @@
         grant))
     (catch Exception _ nil)))
 
+(defn- registration [verifier credential]
+  (some #(when (= credential (:id %)) %) (vals (:entries verifier))))
+
+(defn- cached-verification [{:keys [^LinkedHashMap verified-grants origin rp-id] :as verifier}
+                            {:keys [id] :as row}]
+  ;; All reads are serialized by the broker's connection lock. Memoize verification,
+  ;; not authorization: the caller still authenticates the row and checks live terms.
+  (let [row-key (select-keys row [:id :action :site :state :body :tag])
+        context [origin rp-id]
+        entry (when verified-grants (.get verified-grants id))
+        registered (some->> (get-in entry [:grant :credential]) (registration verifier))]
+    (if (and registered (= [row-key context registered] (:verified entry)))
+      (:grant entry)
+      (when-let [grant (verify-grant verifier row)]
+        (when verified-grants
+          (.put verified-grants id {:verified [row-key context (registration verifier (:credential grant))]
+                                    :grant grant})
+          (when (> (.size verified-grants) MAX_VERIFIED_GRANTS)
+            (.pollFirstEntry verified-grants)))
+        grant))))
+
+(defn- authenticated-grant [key verifier row]
+  (when (matches-tag? key row) (cached-verification verifier row)))
+
 (defn- eligible [tx key verifier {:keys [id action params policy]} now rows]
   (some (fn [row]
-          (if-let [grant (and (matches-tag? key row) (verify-grant verifier row))]
+          (if-let [grant (authenticated-grant key verifier row)]
             (when (and (= policy (get-in grant [:envelope :policy]))
                        (= params (get-in grant [:envelope :params]))
                        (<= (:granted-at grant) now) (< now (:expires-at grant)))
@@ -109,7 +138,7 @@
   [tx key verifier selectors now]
   (reduce (fn [latest [[action site] policy]]
             (reduce (fn [latest row]
-                      (if-let [grant (and (matches-tag? key row) (verify-grant verifier row))]
+                      (if-let [grant (authenticated-grant key verifier row)]
                         (if (and (= policy (get-in grant [:envelope :policy]))
                                  (<= (:granted-at grant) now) (< now (:expires-at grant)))
                           (max latest (:expires-at grant)) latest)
@@ -118,20 +147,24 @@
                                             action site])))
           0 selectors))
 
-(defn- verified-row [tx key verifier id]
-  (when-let [row (first (store/query tx ["SELECT * FROM grants WHERE id = ? AND state IN ('active','spent')" id]))]
-    (when (matches-tag? key row) (verify-grant verifier row))))
-
-(defn usable? [tx key verifier {:keys [id credential expires-at]} now]
+(defn usable? [tx key verifier policy {:keys [id credential expires-at]} now]
   (and (< now expires-at)
        (or (nil? credential)
-           (= credential (:credential (verified-row tx key verifier id))))))
+           (when-let [{:keys [action site state] :as row}
+                      (first (store/query tx ["SELECT * FROM grants WHERE id = ? AND state IN ('active','spent')" id]))]
+             (when-let [grant (authenticated-grant key verifier row)]
+               (and (= credential (:credential grant))
+                    (= (get policy [action site]) (get-in grant [:envelope :policy]))
+                    (<= (:granted-at grant) now)
+                    ;; A consumed one-time browser approval has its own session deadline.
+                    (or (and (= "spent" state) (not= "call" action) (= :per-use (:tier (effective (:envelope grant)))))
+                        (< now (:expires-at grant)))))))))
 
 (defn approved [tx key verifier policy now in-use]
   (let [counts (store/grant-uses-today tx now)]
     (into []
           (keep (fn [{:keys [id action site state] :as row}]
-                  (when-let [{:keys [envelope granted-at expires-at]} (and (matches-tag? key row) (verify-grant verifier row))]
+                  (when-let [{:keys [envelope granted-at expires-at]} (authenticated-grant key verifier row)]
                     (let [ends (if (= "spent" state) (get in-use id 0) expires-at)]
                       (when (and (= (get policy [action site]) (:policy envelope)) (<= granted-at now) (< now ends))
                         {:id id :action action :site site :granted-at granted-at :expires-at ends

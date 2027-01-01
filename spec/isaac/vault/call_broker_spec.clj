@@ -1,5 +1,7 @@
 (ns isaac.vault.call-broker-spec
-  (:require [isaac.vault.api :as api]
+  (:require [clojure.edn :as edn]
+            [isaac.vault.api :as api]
+            [isaac.vault.approval :as approval]
             [isaac.vault.authenticator :as auth]
             [isaac.vault.broker :as sut]
             [isaac.vault.call-http :as http]
@@ -41,12 +43,13 @@
         (should= pending (sut/request! broker "call" {:site "orchard"}))
         (should= [] @@reads))))
 
-  (it "shows the call summary and duration; approval itself never reads or sends the call"
+  (it "shows the configured call without a query or a duplicated maximum; approval never sends the call"
     (with-open [broker (sut/open! @options)]
       (let [{:keys [id]} (invoke! broker {})
             [_ _ html] (page/response broker ORIGIN "GET" (str "/approval/" id) ["approve.example"] nil)]
-        (should-contain "make calls to orchard" html)
-        (should-contain "Passkey approval lasts 1 minute." html)
+        (should-contain "<dt>May</dt><dd><ul class=\"call-rules\" role=\"list\"><li>PATCH /v1/tasks</li></ul></dd>" html)
+        (should-not-contain "?id=7" html)
+        (should-not-contain "Site maximum:" html)
         (should= "approved" (approve! broker @phone id))
         (should= {:status "approved"} (sut/status broker id))
         (should= [] @@reads))))
@@ -58,6 +61,49 @@
       (should= {:error "call not allowed"} (invoke! broker {:method "DELETE"}))
       (should= [] (sut/pending broker))
       (should= [] @@reads)))
+
+  (it "reuses historical proof verification across unchanged call reservations and claims"
+    (with-open [broker (sut/open! @options)]
+      (let [verifications (atom 0)
+            verify approval/verify
+            reserve #(sut/prepare-stream! broker "orchard" {:method "PATCH" :path "/v1/tasks"})]
+        (invoke! broker {})
+        (with-redefs [approval/verify (fn [& args] (swap! verifications inc) (apply verify args))]
+          (should= "approved" (approve! broker @phone "req-1"))
+          (let [verified @verifications]
+            (should (pos? verified))
+            (dotimes [_ 4]
+              (let [{:keys [intent grant]} (reserve)
+                    stop! (fn [])]
+                (should= "req-1" (:id grant))
+                (should (sut/claim-stream! broker intent grant stop! (volatile! nil)))
+                (sut/finish-stream! broker stop!)))
+            (should= verified @verifications))))))
+
+  (it "rechecks an authenticated row and the registered key when either changes after verification"
+    (let [registration (:registration @phone)
+          options (assoc @options :credentials [] :enrollment {:code-hash (integrity/hash-edn "fixture") :expires Long/MAX_VALUE})]
+      (with-open [broker (sut/open! options)]
+        (let [db (:conn broker)
+              lookup #(sut/request! broker "call" {:site "orchard"})
+              present {:id "req-1" :status "approved"}]
+          (store/enroll-key! db registration)
+          (lookup)
+          (should= "approved" (approve! broker @phone "req-1"))
+          (should= present (lookup))
+          (let [{:keys [id action site state body tag]} (first (store/query db ["SELECT * FROM grants"]))
+                set-row! #(store/execute! db ["UPDATE grants SET body = ?, tag = ? WHERE id = ?" %1 %2 id])
+                moved (-> body edn/read-string (assoc-in [:envelope :nonce] "different-nonce") integrity/encode-edn)
+                new-tag (integrity/mac (:mac-key broker) ["grant/v1" id action site state moved])]
+            (set-row! body "not-the-tag")
+            (should= "pending" (:status (lookup)))
+            (set-row! moved new-tag)
+            (should= "pending" (:status (lookup)))
+            (set-row! body tag)
+            (should= present (lookup)))
+          (let [replacement (:registration (auth/create "replacement"))]
+            (store/execute! db ["UPDATE approver SET cose = ? WHERE id = ?" (:cose replacement) (:id registration)])
+            (should= "pending" (:status (lookup))))))))
 
   (it "starts a fresh request at lease expiry or after grant revocation"
     (with-open [broker (sut/open! @options)]

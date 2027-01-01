@@ -28,7 +28,7 @@
 (def MAX_CONCURRENT_CALLS 4)
 
 (defrecord Broker [conn lock requests limits recent origin-refusals clock verifier policy mac-key vault executor
-                   issue-handle! witness! enrollment sessions call-recent call-slots call-transport secret-cache browser-uses stream-uses name]
+                   issue-handle! witness! enrollment sessions call-recent call-slots call-transport secret-cache browser-uses stream-uses name verified-grants]
   Closeable
   (close [_]
     (locking lock
@@ -72,25 +72,26 @@
                   (enrollment/open conn approval-origin enrollment #(.toEpochMilli ^Instant (clock)) witness!
                                    (fn [tx id count] (grants/advance-counter! tx mac-key id count))))
                 (session/open executor) (atom {}) (Semaphore. MAX_CONCURRENT_CALLS) call-transport
-                (cache/open #(.toEpochMilli ^Instant (clock))) (atom {}) (atom {}) name)
+                (cache/open #(.toEpochMilli ^Instant (clock))) (atom {}) (atom {}) name (grants/verification-cache))
       (catch Exception e (.close conn) (throw e)))))
 
-(defn- current-verifier [{:keys [conn verifier enrollment]}]
-  (if enrollment
-    (approval/verifier (:origin verifier) (store/active-keys conn))
-    (let [revoked (store/revoked-key-ids conn)]
-      (if (seq revoked)
-        (update verifier :entries (fn [entries] (into {} (remove #(revoked (:id (val %)))) entries)))
-        verifier))))
+(defn- current-verifier [{:keys [conn verifier enrollment verified-grants]}]
+  (assoc (if enrollment
+           (approval/verifier (:origin verifier) (store/active-keys conn))
+           (let [revoked (store/revoked-key-ids conn)]
+             (if (seq revoked)
+               (update verifier :entries (fn [entries] (into {} (remove #(revoked (:id (val %)))) entries)))
+               verifier)))
+         :verified-grants verified-grants))
 
 (defn- transaction! [{:keys [conn witness!]} f] (store/transaction! conn witness! f))
 
 (defn- now-ms [broker] (.toEpochMilli ^Instant ((:clock broker))))
 
-(defn- authorization-active? [{:keys [conn mac-key requests] :as broker} {:keys [authorization]}]
+(defn- authorization-active? [{:keys [conn mac-key requests policy] :as broker} {:keys [authorization]}]
   (locking conn
     (and (not (get-in @requests [(:terminal-id authorization) :terminal-ended?]))
-         (grants/usable? conn mac-key (current-verifier broker) authorization (now-ms broker)))))
+         (grants/usable? conn mac-key (current-verifier broker) policy authorization (now-ms broker)))))
 
 (defn- refresh-retention! [{:keys [conn mac-key policy requests secret-cache browser-uses stream-uses] :as broker} ref]
   (let [now (now-ms broker)
@@ -103,7 +104,7 @@
           (let [verifier (current-verifier broker)]
             [(grants/live-until conn mac-key verifier selectors now)
              (reduce max 0 (for [[_ {:keys [alias authorization]}] (concat @browser-uses @stream-uses)
-                                 :when (and (= ref alias) (grants/usable? conn mac-key verifier authorization now))]
+                                 :when (and (= ref alias) (grants/usable? conn mac-key verifier policy authorization now))]
                              (:expires-at authorization)))]))]
     (cache/approved-until! secret-cache ref (max grant-expiry terminal-expiry use-expiry))))
 
