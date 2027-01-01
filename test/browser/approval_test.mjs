@@ -86,7 +86,7 @@ async function statusIs(page, value) {
 async function postFromPage(page, button, path, expectedStatus) {
   const [reply] = await Promise.all([
     page.waitForResponse(r => r.url() === origin + path && r.request().method() === 'POST'),
-    page.locator(button).click(),
+    typeof button === 'function' ? button() : page.locator(button).click(),
   ]).catch(async cause => {
     const status = await page.locator('#status').textContent();
     throw new Error(`${path} did not complete (page status: ${JSON.stringify(status)})`, {cause});
@@ -130,6 +130,7 @@ test('Chromium enrolls a virtual passkey, approves with it, and denies a separat
     assert.equal(await page.title(), 'Waiting · Marigold vault');
     assert.deepEqual(await page.getByRole('navigation').getByRole('link').allTextContents(), ['5Waiting', 'Approved']);
     await capture(page, 'chromium', 'waiting');
+    await page.clock.install();
     await page.getByRole('link', {name: /garden-log/}).click();
     assert.equal(await page.getByRole('radio', {name: '30 days'}).isChecked(), true);
     const day = page.getByRole('radio', {name: '1 day', exact: true});
@@ -138,6 +139,13 @@ test('Chromium enrolls a virtual passkey, approves with it, and denies a separat
     assert.equal(await page.getByRole('radio', {name: '30 days'}).isChecked(), true);
     await page.getByRole('radio', {name: '30 days'}).press('ArrowLeft');
     assert.equal(await day.isChecked(), true);
+    const tree = await page.locator('main').ariaSnapshot();
+    assert.match(tree, /group "For how long\?"/);
+    assert.match(tree, /radio "1 day" \[checked\]/);
+    const countdown = page.locator('[data-left]').first();
+    const before = await countdown.textContent();
+    await page.clock.fastForward(70000);
+    assert.notEqual(await countdown.textContent(), before);
     await capture(page, 'chromium', 'choose');
     await postFromPage(page, '#approve', `/approve/${ids[0]}`, 200);
     await statusIs(page, 'Approved');
@@ -230,7 +238,8 @@ test('WebKit shows the live approval and ends it after keyboard confirmation', a
     assert.equal(await end.evaluate(node => document.activeElement === node), true);
     await end.press('Enter');
     await capture(page, 'webkit', 'confirm');
-    await postFromPage(page, '[data-confirm]', `/end/${ids[0]}`, 200);
+    assert.match(await page.locator('main').ariaSnapshot(), /group "End this approval\?"/);
+    await postFromPage(page, () => page.getByRole('button', {name: 'End it'}).press('Enter'), `/end/${ids[0]}`, 200);
     await statusIs(page, 'Approval ended. No agent can use anything.');
     await page.reload();
     await page.getByText('No agent can use anything', {exact: true}).waitFor();
