@@ -152,7 +152,8 @@
                  (assoc :crew (name crew)))})))
 
 (defn request-tool [{:keys [socket-path] :or {socket-path DEFAULT_SOCKET}}]
-  {:description "Request Vault approval to log in, make API calls, or check out on a configured site. Checkout requires max in whole dollars. Omit length to ask for the site maximum."
+  {:context [:caller-crew]
+   :description "Request Vault approval to log in, make API calls, or check out on a configured site. Checkout requires max in whole dollars. Omit length to ask for the site maximum."
    :parameters {:type "object" :properties {"action" {:type "string" :enum ["login" "call" "checkout"]}
                                             "site" {:type "string"}
                                             "length" {:type "string" :enum LENGTHS}

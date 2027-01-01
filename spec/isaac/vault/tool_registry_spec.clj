@@ -11,16 +11,16 @@
 
 (def SOCKET "/fixture/agent.sock")
 
-(def TURN-ARGS
-  {"session_key" "fixture-session"
-   "caller_crew" "fixture-caller"
-   "turn_cwd" "/fixture/work"
-   "request_id" "fixture-turn"
+(def TURN-CONTEXT
+  {:session-key "fixture-session"
+   :caller-crew "fixture-caller"
+   :turn-cwd "/fixture/work"
+   :request-id "fixture-turn"
    :progress! (fn [_] (throw (AssertionError. "Vault should not call the progress callback")))})
 
 (defn- execute-for-turn [tool-name factory args]
   (tools/register! (assoc (factory {:socket-path SOCKET}) :name tool-name))
-  (:result (tools/execute tool-name (merge args TURN-ARGS) #{tool-name} nil {:timeout-ms 5000})))
+  (:result (tools/execute tool-name args #{tool-name} nil {:timeout-ms 5000} {:host-context TURN-CONTEXT})))
 
 (defn- responses-call []
   (let [item {:type "function_call" :id "fc-1" :name "vault__request"}
@@ -62,13 +62,18 @@
                (execute-for-turn name sut/request-tool arguments))
       (should= [[SOCKET {:op "request" :action "login" :params {:site "fixture" :crew "fixture-caller"}}]] @@calls)))
 
-  (it "sends an optional requested length without substituting session metadata for the crew name"
-    (let [handler (:handler (sut/request-tool {:socket-path SOCKET}))]
-      (handler {"action" "login" "site" "fixture" "length" "1 day" :caller_crew :fixture-caller
-                :session_key "not-the-crew"})
-      (should= [[SOCKET {:op "request" :action "login" :params {:site "fixture" :crew "fixture-caller" :length "1 day"}}]]
-               @@calls)
-      (should= "Invalid Vault request" (handler {"action" "login" "site" "fixture" "length" "2 years"}))))
+  (it "passes the requested length and trusted crew, ignoring a crew name supplied by the model"
+    (execute-for-turn "vault__request" sut/request-tool
+                      {"action" "login" "site" "fixture" "length" "1 day" :caller_crew "model-claim"})
+    (should= [[SOCKET {:op "request" :action "login" :params {:site "fixture" :crew "fixture-caller" :length "1 day"}}]]
+             @@calls)
+    (should= "Invalid Vault request"
+             (execute-for-turn "vault__request" sut/request-tool {"action" "login" "site" "fixture" "length" "2 years"})))
+
+  (it "declares only caller-crew for request and no host context for the other tools"
+    (should= [:caller-crew] (:context (sut/request-tool {})))
+    (doseq [factory [sut/status-tool sut/session-tool sut/call-tool]]
+      (should-be-nil (:context (factory {})))))
 
   (for [[tool factory args message]
         [["request" sut/request-tool {"action" "checkout" :site "fixture" "max" 10}
