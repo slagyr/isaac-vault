@@ -95,6 +95,24 @@
             (should= {:error "call may have gone through"} (deref finished 2500 :exceeded-deadline))
             (finally (deliver release true)))))))
 
+  (it "uses a total deadline even while the server keeps the connection active"
+    (let [finished (promise)
+          {:keys [origin service]} (https/start!
+                                     (fn [ex]
+                                       (.sendResponseHeaders ex 200 0)
+                                       (with-open [out (.getResponseBody ex)]
+                                         (loop []
+                                           (when-not (realized? finished)
+                                             (.write out (int \x))
+                                             (.flush out)
+                                             (deref finished 50 nil)
+                                             (recur))))))]
+      (with-open [_ service]
+        (let [result (future (invoke! origin (https/trust) {:timeout-ms 800}))]
+          (try
+            (should= {:code 200 :content-type nil :body nil} (deref result 2200 :exceeded-deadline))
+            (finally (deliver finished true)))))))
+
   (it "blanks a status code matching a credential and detects more encoded representations"
     (let [{:keys [origin service]} (https/start! #(https/send! % 200 {"Content-Type" "text/x-200"} "key=200"))]
       (with-open [_ service]
@@ -112,12 +130,12 @@
         (should= {:code 206 :content-type nil :body nil} (invoke! origin (https/trust) {})))))
 
   (it "cuts text at a UTF-8 boundary and never emits a clipped key fragment"
-    (let [prefix (apply str (repeat (- sut/MAX_RESPONSE_BYTES 2) "z"))
+    (let [prefix (apply str (repeat (- 8192 2) "z"))
           {:keys [origin service]} (https/start! #(https/send! % 201 {} (str prefix SAMPLE "東" prefix)))]
       (with-open [_ service]
         (should= {:code 201 :content-type nil :body (str prefix "  ") :truncated true}
                  (invoke! origin (https/trust) {}))))
-    (let [prefix (apply str (repeat (dec sut/MAX_RESPONSE_BYTES) "z"))
+    (let [prefix (apply str (repeat (dec 8192) "z"))
           {:keys [origin service]} (https/start! #(https/send! % 201 {} (str prefix "東京")))]
       (with-open [_ service]
         (should= {:code 201 :content-type nil :body prefix :truncated true}
