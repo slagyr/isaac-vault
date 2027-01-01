@@ -7,6 +7,7 @@
             [isaac.vault.grants :as grants]
             [isaac.vault.integrity :as integrity]
             [isaac.vault.json :as json]
+            [isaac.vault.length :as length]
             [isaac.vault.onepassword :as onepassword]
             [isaac.vault.request :as request]
             [isaac.vault.secret-cache :as cache]
@@ -18,7 +19,6 @@
            (java.util.concurrent Semaphore)))
 
 (def REQUEST_LIFETIME_MS 300000)
-(def MAX_LEASE_SECONDS (* 30 24 60 60))
 (def TERMINAL_STRIKE_LIMIT 5)
 (def TERMINAL_LOCK_MS (* 15 60 1000))
 (def RATE_WINDOW_MS 60000)
@@ -28,7 +28,7 @@
 (def MAX_CONCURRENT_CALLS 4)
 
 (defrecord Broker [conn lock requests limits recent origin-refusals clock verifier policy mac-key vault executor
-                   issue-handle! witness! enrollment sessions call-recent call-slots call-transport secret-cache browser-uses stream-uses]
+                   issue-handle! witness! enrollment sessions call-recent call-slots call-transport secret-cache browser-uses stream-uses name]
   Closeable
   (close [_]
     (locking lock
@@ -46,15 +46,15 @@
               (case tier
                 :standing (and reusable? (nil? lease-seconds))
                 :per-use (nil? lease-seconds)
-                :lease (and reusable? (int? lease-seconds) (<= 1 lease-seconds MAX_LEASE_SECONDS))
+                :lease (and reusable? (int? lease-seconds) (<= 1 lease-seconds length/MAX_LEASE_SECONDS))
                 false)))))
 
 (defn open!
   [{:keys [db-path approval-origin credentials clock policy mac-key vault executor issue-handle! witness! enrollment
-           max-pending per-action-per-minute call-transport]
+           max-pending per-action-per-minute call-transport name]
     :or {max-pending DEFAULT_MAX_PENDING per-action-per-minute DEFAULT_PER_ACTION_PER_MINUTE
-         clock #(Instant/now) issue-handle! #(str "s-" (integrity/nonce))}}]
-  (when-not (and (string? db-path) (not-empty db-path)
+         name "Isaac" clock #(Instant/now) issue-handle! #(str "s-" (integrity/nonce))}}]
+  (when-not (and (request/plain-text? 40 name) (string? db-path) (not-empty db-path)
                  (bytes? mac-key) (= 32 (alength ^bytes mac-key))
                  (ifn? vault)
                  (or (and (ifn? (:navigate! executor)) (or (ifn? (:perform! executor)) (ifn? (:guide! executor))))
@@ -72,7 +72,7 @@
                   (enrollment/open conn approval-origin enrollment #(.toEpochMilli ^Instant (clock)) witness!
                                    (fn [tx id count] (grants/advance-counter! tx mac-key id count))))
                 (session/open executor) (atom {}) (Semaphore. MAX_CONCURRENT_CALLS) call-transport
-                (cache/open #(.toEpochMilli ^Instant (clock))) (atom {}) (atom {}))
+                (cache/open #(.toEpochMilli ^Instant (clock))) (atom {}) (atom {}) name)
       (catch Exception e (.close conn) (throw e)))))
 
 (defn- current-verifier [{:keys [conn verifier enrollment]}]
@@ -123,7 +123,7 @@
           (do (cache/discard! secret-cache used) nil))))))
 
 (defn- begin-browser-use! [{:keys [lock browser-uses] :as broker} {:keys [id authorization authorized-at policy] :as row}]
-  (when (or (nil? (:credential authorization)) (= :per-use (:tier policy)))
+  (when (or (nil? (:credential authorization)) (= :per-use (:tier authorization)))
     (locking lock
       (when (authorization-active? broker row)
         (swap! browser-uses assoc id {:alias (:ref policy)
@@ -165,25 +165,49 @@
 (defn- pending? [now row]
   (and (= "pending" (:status row)) (not (expired? now row))))
 
+(defn page-now [broker] (now-ms broker))
+
+(defn waiting-rows [broker]
+  (let [now (now-ms broker)]
+    (->> @(:requests broker) vals (filter #(pending? now %)) (sort-by (juxt :expires :id)))))
+
+(defn request-row [broker id]
+  (when-let [row (get @(:requests broker) id)]
+    (cond-> row (expired? (now-ms broker) row) (assoc :status "expired"))))
+
+(defn- managed-uses [{:keys [browser-uses stream-uses sessions]}]
+  (concat (vals @browser-uses) (vals @stream-uses)
+          (for [{:keys [request expires]} (vals @(:entries sessions))]
+            {:authorization (update (:authorization request) :expires-at min expires)})))
+
+(defn approved [{:keys [conn mac-key policy lock] :as broker}]
+  (locking lock
+    (locking conn
+      (let [in-use (reduce (fn [acc {:keys [authorization]}]
+                             (if-let [id (:id authorization)]
+                               (update acc id (fnil max 0) (:expires-at authorization)) acc))
+                           {} (managed-uses broker))]
+        (grants/approved conn mac-key (current-verifier broker) policy (now-ms broker) in-use)))))
+
 (defn- pending-summary [{:keys [id expires] :as row}]
   {:id id :summary (request/summary row) :expires (str (Instant/ofEpochMilli expires))})
 
 (defn pending [broker]
-  (let [now (now-ms broker)]
-    (->> @(:requests broker) vals
-         (filter #(pending? now %))
-         (sort-by (juxt :expires :id))
-         (mapv pending-summary))))
+  (mapv pending-summary (waiting-rows broker)))
 
 (defn pending-request [broker id]
   (let [row (get @(:requests broker) id)]
     (when (pending? (now-ms broker) row)
       (assoc (pending-summary row) :passkey-duration (approval/passkey-duration (:policy row))))))
 
-(defn challenge-options [broker id]
-  (let [row (get @(:requests broker) id)]
-    (when (and (= "pending" (:status row)) (not (expired? (now-ms broker) row)))
-      (approval/options-json (current-verifier broker) (approval/challenge row)))))
+(defn challenge-options
+  ([broker id] (challenge-options broker id nil))
+  ([broker id choice]
+   (let [row (get @(:requests broker) id)]
+     (when (and (pending? (now-ms broker) row)
+                (or (nil? choice) (length/allowed? (:policy row) choice)))
+       (approval/options-json (current-verifier broker)
+                              (approval/challenge (assoc row :length (or choice (:requested-length row)))))))))
 
 (defn- action-event [{:keys [id action params]} event]
   {:event event :id id :action action :site (:site params)})
@@ -199,7 +223,7 @@
   (let [tickets (atom {})
         row (cond-> (assoc request :secret-tickets tickets)
               ;; The request deadline limits claiming a per-use approval, not the claimed browser use.
-              (and (= :per-use (:tier policy)) (get-in request [:authorization :credential]))
+              (and (= :per-use (get-in request [:authorization :tier])) (get-in request [:authorization :credential]))
               (assoc-in [:authorization :expires-at] (+ authorized-at session/LIFETIME_MS)))
         published? (volatile! false)
         ended! #(end-browser-use! broker row (not= :finished %))
@@ -207,6 +231,8 @@
                   (locking lock
                     (let [row (cond-> row guided? (assoc :guided-state (atom :open)))
                           now (now-ms broker)]
+                      (when-not (authorization-active? broker row)
+                        (throw (ex-info "approval ended" {})))
                       (session/put! sessions handle context row
                                     (min (+ (if guided? authorized-at now) session/LIFETIME_MS)
                                          (get-in row [:authorization :expires-at]))
@@ -259,7 +285,7 @@
   (transaction! broker
     (fn [tx]
       (let [row (assoc intent :id (store/next-id! tx) :policy policy :nonce (integrity/nonce)
-                       :origin (:origin verifier) :expires (+ now REQUEST_LIFETIME_MS))]
+                       :origin (:origin verifier) :created-at now :expires (+ now REQUEST_LIFETIME_MS))]
         (store/audit! tx (action-event row :request/created))
         (if-let [authorization (when (not= "call" (:action row))
                                   (grants/reusable! tx mac-key (current-verifier broker) row now))]
@@ -294,9 +320,10 @@
               (vals @(:requests broker))))))
 
 (defn- ask-call! [{:keys [requests] :as broker} intent now]
-  (let [{:keys [policy params]} intent]
+  (let [{:keys [policy params requested-length crew]} intent]
     (if-let [existing (some #(when (and (= "call" (:action %)) (= params (:params %)) (= policy (:policy %))
-                                       (pending? now %)) %)
+                                       (or (nil? requested-length) (= requested-length (:requested-length %)))
+                                       (or (nil? crew) (= crew (:crew %))) (pending? now %)) %)
                             (vals @requests))]
       (select-keys existing [:id :status])
       (select-keys (create! broker (dissoc intent :policy) policy) [:id :status :error]))))
@@ -305,14 +332,17 @@
   (let [{:keys [error] :as intent} (request/validate action params)]
     (if error intent
         (if-let [policy (get (:policy broker) [action (:site params)])]
-          (if (= "call" action)
+          (cond
+            (and (:requested-length intent) (not (length/allowed? policy (:requested-length intent))))
+            {:error "length not allowed"}
+            (= "call" action)
             (locking (:lock broker)
               (let [now (now-ms broker)
                     intent (assoc intent :policy policy)]
                 (if-let [grant (call-grant broker intent now)]
                   {:id (:id grant) :status "approved"}
                   (ask-call! broker intent now))))
-            (let [{:keys [id status] :as row} (create! broker intent policy)]
+            :else (let [{:keys [id status] :as row} (create! broker intent policy)]
               (if (:error row) row {:id id :status (if (= "executing" status) (complete! broker row) status)})))
           {:error "unknown site"}))))
 
@@ -340,7 +370,7 @@
                      (transaction! broker #(grants/claim-call! % mac-key (current-verifier broker) intent now id)))]
       (when claimed?
         (when on-claim! (on-claim! claimed?))
-        (when (or terminal? (= :per-use (get-in intent [:policy :tier])))
+        (when (or terminal? (= :per-use (:tier claimed?)))
           (refresh-retention! broker (get-in intent [:policy :ref])))
         claimed?))))
 
@@ -429,8 +459,8 @@
   nil)
 
 (defn record-http-origin-refusal! [{:keys [origin-refusals] :as broker} operation id]
-  ;; Two process-wide samples per minute at most, regardless of the IDs or headers sent.
-  (when (#{"approve" "deny"} operation)
+  ;; One sample per operation per minute, regardless of the IDs or headers sent.
+  (when (#{"approve" "deny" "end"} operation)
     (locking origin-refusals
       (let [now (now-ms broker)
             last-sample (get @origin-refusals operation)]
@@ -439,10 +469,11 @@
           (transaction! broker #(store/audit! % {:event :request/refused :id id :operation operation
                                                  :reason "bad-http-origin"})))))))
 
-(defn- authorize! [tx {:keys [mac-key] :as broker} {:keys [id status] :as row} proof]
+(defn- authorize! [tx {:keys [mac-key] :as broker} {:keys [id status policy length] :as row} proof]
   (cond
     (not= "pending" status) (refuse! tx id "not-pending")
     (expired? (now-ms broker) row) (refuse! tx id "expired")
+    (and length (not (length/allowed? policy length))) (refuse! tx id "bad-length")
     :else
     (let [verified (approval/verify (current-verifier broker) (approval/challenge row) proof #(grants/prior-count tx mac-key %))
           now (now-ms broker)]
@@ -452,21 +483,25 @@
         :else
         (do
           (grants/advance-counter! tx mac-key (:credential verified) (:count verified))
-          (let [authorization (or (grants/issue-and-claim! tx mac-key (dissoc row :status) proof verified now)
+          (let [authorization (or (grants/issue-and-claim! tx mac-key (select-keys row [:id :action :params :nonce :expires :origin :policy :length])
+                                                               proof verified now)
                                   (throw (ex-info "grant already claimed" {})))]
             (store/audit! tx (assoc (action-event row :request/approved) :key (:label verified)))
-            (if (= "call" (:action row)) (assoc row :status "approved")
-                (assoc row :status "executing" :authorized-at now :authorization authorization))))))))
+            (if (= "call" (:action row)) (assoc row :status "approved" :approved? true :authorization authorization)
+                (assoc row :status "executing" :approved? true :authorized-at now :authorization authorization))))))))
 
-(defn approve! [{:keys [lock requests] :as broker} id proof]
-  (let [execution (locking lock
-                    (when-let [row (get @requests id)]
-                      (let [claimed (transaction! broker #(authorize! % broker row proof))]
-                        (when claimed
-                          (swap! requests assoc id claimed)
-                          (refresh-retention! broker (get-in claimed [:policy :ref]))
-                          claimed))))]
-    (if execution (do (when-not (= "call" (:action execution)) (complete! broker execution)) "approved") "refused")))
+(defn approve!
+  ([broker id proof] (approve! broker id nil proof))
+  ([{:keys [lock requests] :as broker} id choice proof]
+   (let [execution (locking lock
+                     (when-let [row (get @requests id)]
+                       (let [row (assoc row :length (or choice (:requested-length row)))
+                             claimed (transaction! broker #(authorize! % broker row proof))]
+                         (when claimed
+                           (swap! requests assoc id claimed)
+                           (refresh-retention! broker (get-in claimed [:policy :ref]))
+                           claimed))))]
+     (if execution (do (when-not (= "call" (:action execution)) (complete! broker execution)) "approved") "refused"))))
 
 (defn- terminal-locked? [now {:keys [locked-until]}]
   (and locked-until (< now locked-until)))
@@ -495,9 +530,9 @@
         (store/clear-terminal-attempts! tx)
         (if (pending? (now-ms broker) row)
           (do (store/audit! tx (assoc (action-event row :request/approved) :key "terminal"))
-              (if (= "call" (:action row)) (assoc row :status "approved" :terminal-call true)
+              (if (= "call" (:action row)) (assoc row :status "approved" :approved? true :terminal-call true :length "once")
                 (let [now (now-ms broker)]
-                  (assoc row :status "executing" :authorized-at now
+                  (assoc row :status "executing" :approved? true :length "once" :authorized-at now
                          :authorization {:expires-at (+ now session/LIFETIME_MS)}))))
           "refused")))))
 
@@ -524,6 +559,9 @@
 (defn- revoke! [{:keys [lock secret-cache stream-uses] :as broker} revoke!]
   (locking lock
     (when (revoke!)
+      (doseq [[id {:keys [request]}] @(:entries (:sessions broker))
+              :when (not (authorization-active? broker request))]
+        (session/drop! (:sessions broker) id :closed))
       (doseq [ref (cache/aliases secret-cache)] (refresh-retention! broker ref))
       (doseq [[stop! row] @stream-uses :when (not (authorization-active? broker row))] (stop!))
       true)))

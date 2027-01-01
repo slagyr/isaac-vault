@@ -26,11 +26,11 @@
                  :vault {"fruits" {:password "fixture"} "berries" {:password "fixture"}}
                  :executor {:navigate! (fn [pin _] {:origin pin}) :perform! (constantly true)}})
 
-  (it "accepts settings from one second through 30 days and refuses values outside that range"
+  (it "accepts settings from one second through one year and refuses values outside that range"
     (let [settings #(assoc-in @options [:policy LOGIN :lease-seconds] %)]
-      (doseq [seconds [0 2592001]]
+      (doseq [seconds [0 31536001]]
         (should-throw ExceptionInfo "invalid broker configuration" (with-open [_ (sut/open! (settings seconds))])))
-      (doseq [seconds [1 86401 2592000]]
+      (doseq [seconds [1 86401 2592000 31536000]]
         (with-open [broker (sut/open! (settings seconds))]
           (should= "pending" (:status (request! broker)))))))
 

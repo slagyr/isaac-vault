@@ -120,33 +120,37 @@
 
 (defn- refuse-origin! [broker method path]
   (when (= "POST" method)
-    (let [[_ operation id] (re-matches #"/(approve|deny)/([^/]+)" path)]
+    (let [[_ operation id] (re-matches #"/(approve|deny|end)/([^/]+)" path)]
       (when (request/id? id)
         (try (broker/record-http-origin-refusal! broker operation id)
              (catch Exception _ ;; An audit failure must not change the refusal or log request data.
                (.println System/err "{\"event\":\"audit/origin-refusal-write-failed\"}"))))))
   [403 {:status "refused"}])
 
-(defn- client-reply [broker approval-origin method path origins read-proof!]
-  (let [registration? (and (:enrollment broker) (api/REGISTER_PATHS path))]
-    (if (and (or registration? (seq origins)) (not= [approval-origin] (vec origins)))
+(defn- client-reply [broker approval-origin method path hosts origins read-proof!]
+  (let [end? (and (= "POST" method) (.startsWith path "/end/"))
+        registration? (and (:enrollment broker) (api/REGISTER_PATHS path))]
+    (if (or (and (or end? registration? (seq origins)) (not= [approval-origin] (vec origins)))
+            (and end? (not= [(.getAuthority (URI. approval-origin))] (vec hosts))))
       (refuse-origin! broker method path)
       (try
-        (let [proof (when (and (= method "POST") (or registration? (.startsWith path "/approve/")))
+        (let [proof (when (and (= method "POST") (or registration? (.startsWith path "/approve/") (.startsWith path "/challenge/")))
                       (read-proof!))]
           (if registration? (api/registration broker method path proof) (api/client broker method path proof)))
         (catch Exception _ [400 api/INVALID])))))
 
-(defn enrollment-page [origin authority method path]
-  (when (and (= "GET" method) (= (.getAuthority (URI. origin)) authority))
-    (when-let [[resource content-type] (case path
-                                        "/enroll" ["enroll.html" "text/html; charset=utf-8"]
-                                        "/enroll.js" ["enroll.js" "text/javascript; charset=utf-8"]
-                                        nil)]
-      [200 {"Content-Type" content-type "Cache-Control" "no-store" "X-Content-Type-Options" "nosniff"
-            "Content-Security-Policy" "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
-            "Referrer-Policy" "no-referrer"}
-       (slurp (io/resource (str "isaac/vault/" resource)) :encoding "UTF-8")])))
+(defn enrollment-page
+  ([origin authority method path] (enrollment-page nil origin authority method path))
+  ([broker origin authority method path]
+   (when (and (= "GET" method) (= (.getAuthority (URI. origin)) authority))
+     (when-let [[body content-type] (case path
+                                    "/enroll" [(page/enrollment broker) "text/html; charset=utf-8"]
+                                    "/enroll.js" [(slurp (io/resource "isaac/vault/enroll.js") :encoding "UTF-8")
+                                                  "text/javascript; charset=utf-8"]
+                                    nil)]
+       [200 {"Content-Type" content-type "Cache-Control" "no-store" "X-Content-Type-Options" "nosniff"
+             "Content-Security-Policy" "default-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"
+             "Referrer-Policy" "no-referrer"} body]))))
 
 (defn client-response [broker origin method path headers read-proof!]
   (let [hosts (get headers "Host")
@@ -154,8 +158,8 @@
     (if (page/approval-route? path)
       (page/response broker origin method path hosts origins)
       (or (when (and (:enrollment broker) (= 1 (count hosts)))
-            (enrollment-page origin (first hosts) method path))
-          (let [[status body] (client-reply broker origin method path origins read-proof!)]
+            (enrollment-page broker origin (first hosts) method path))
+          (let [[status body] (client-reply broker origin method path hosts origins read-proof!)]
             [status {"Content-Type" "application/json; charset=utf-8" "Cache-Control" "no-store"
                      "X-Content-Type-Options" "nosniff"} (json/write-json body)])))))
 

@@ -99,7 +99,7 @@
 
 (def HOST_ARGS ["session_key" "caller_crew" "turn_cwd" "request_id" "progress!" "crew" "state_dir"])
 
-(defn- with-tool-args [handler]
+(defn- with-tool-args [handler & [with-crew?]]
   (fn [args]
     ;; Check for collisions before dropping host metadata or operation-specific unused fields.
     (let [normalized (reduce-kv (fn [result key value]
@@ -110,7 +110,9 @@
                                       (assoc result field value))))
                                 {} args)]
       (if normalized
-        (handler (apply dissoc normalized HOST_ARGS))
+        (let [args (apply dissoc normalized HOST_ARGS)
+              crew (get normalized "caller_crew")]
+          (if with-crew? (handler args crew) (handler args)))
         "Duplicate Vault argument"))))
 
 (defn status-tool [{:keys [socket-path] :or {socket-path DEFAULT_SOCKET}}]
@@ -129,31 +131,39 @@
 (defn- missing-arg [args required]
   (some #(when (empty-arg? (get args %)) %) required))
 
-(defn- request-message [{:strs [action site max] :as args}]
+(def LENGTHS ["once" "1 day" "30 days" "1 year" "until ended"])
+
+(defn- request-message [{:strs [action site max length] :as args} crew]
   (let [login?   (= "login" action)
         required (cond-> ["action" "site"] (= "checkout" action) (conj "max"))
         missing  (missing-arg args required)
         args     (cond-> args (or login? (and (= "call" action) (empty-arg? max))) (dissoc "max"))]
     (cond
       missing {:error (str "Vault request requires " missing)}
-      (and (= (set required) (set (keys args))) (string? site) (re-matches #"[a-z0-9][a-z0-9-]{0,63}" site))
-      (case action
-        ("login" "call") {:op "request" :action action :params {:site site}}
-        "checkout" (when (pos-int? max) {:op "request" :action action :params {:site site :max max}})
-        nil))))
+      (and (= (set required) (set (keys (dissoc args "length"))))
+           (or (not (contains? args "length")) (some #{length} LENGTHS))
+           (string? site) (re-matches #"[a-z0-9][a-z0-9-]{0,63}" site)
+           (or (#{"call" "login"} action) (and (= "checkout" action) (pos-int? max))))
+      {:op "request" :action action
+       :params (cond-> {:site site}
+                 (= "checkout" action) (assoc :max max)
+                 length (assoc :length length)
+                 (or (keyword? crew) (and (string? crew) (not (str/blank? crew))))
+                 (assoc :crew (name crew)))})))
 
 (defn request-tool [{:keys [socket-path] :or {socket-path DEFAULT_SOCKET}}]
-  {:description "Request Vault approval to log in, make API calls, or check out on a configured site. Checkout requires max in whole dollars."
+  {:description "Request Vault approval to log in, make API calls, or check out on a configured site. Checkout requires max in whole dollars. Omit length to ask for the site maximum."
    :parameters {:type "object" :properties {"action" {:type "string" :enum ["login" "call" "checkout"]}
                                             "site" {:type "string"}
+                                            "length" {:type "string" :enum LENGTHS}
                                             "max" {:type "integer" :minimum 1
                                                    :description "Only for checkout; omit for login."}}
                 :required ["action" "site"] :additionalProperties false}
    :handler (with-tool-args
-              (fn [args]
-                (if-let [{:keys [error] :as message} (request-message args)]
+              (fn [args crew]
+                (if-let [{:keys [error] :as message} (request-message args crew)]
                   (or error (tool-call socket-path message))
-                  "Invalid Vault request")))})
+                  "Invalid Vault request")) true)})
 
 (def CALL_REQUIRED ["site" "method" "path"])
 (def CALL_FIELDS (conj (set CALL_REQUIRED) "body"))

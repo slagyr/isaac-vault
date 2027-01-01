@@ -12,6 +12,7 @@
             [isaac.vault.daemon :as daemon]
             [isaac.vault.client.module :as module]
             [isaac.vault.json :as json]
+            [isaac.vault.length :as length]
             [isaac.vault.main :as cli]
             [isaac.vault.terminal :as terminal]
             [isaac.vault.features.browser-fixture :as browser-fixture]
@@ -175,8 +176,26 @@
 (defn open-page! [id origin]
   (g/assoc! :page (client-call origin "GET" (str "/approval/" id) nil)))
 
-(defn open-waiting-list! []
-  (g/assoc! :page (client-call (g/get :origin) "GET" "/" nil)))
+(defn open-path! [path]
+  (g/assoc! :page (client-call (g/get :origin) "GET" path nil)))
+
+(defn open-waiting-list! [] (open-path! "/"))
+
+(defn end-approval! [id]
+  (let [[_ _ body] (client-call (g/get :origin) "POST" (str "/end/" id) nil)]
+    (g/assoc! :client (get (json/read-json body) "status"))))
+
+(defn approve-for! [label id display-length]
+  (let [origin (g/get :origin)
+        choice (length/request-option display-length)
+        [status _ body] (client-call origin "POST" (str "/challenge/" id) (json/write-json {:length choice}))
+        result (if (= 200 status)
+                 (let [challenge (get-in (json/read-json body) ["publicKey" "challenge"])
+                       proof (auth/assertion (g/get-in [:keys label]) challenge origin)]
+                   (last (client-call origin "POST" (str "/approve/" id)
+                                      (json/write-json {:length choice :proof (json/read-json proof)}))))
+                 body)]
+    (g/assoc! :client (get (json/read-json result) "status"))))
 
 (defn deny-from-page! [id]
   (let [origin (g/get :origin)
@@ -197,7 +216,7 @@
   (let [origin (g/get :origin)]
     (open-page! id origin)
     (let [[status _ html] (g/get :page)
-          [_ page-id] (re-find #"id=\"request-id\">(req-[0-9]+)</code>" html)]
+          [_ page-id] (re-find #"data-request=\"(req-[0-9]+)\"" html)]
       (when (and (= 200 status) page-id)
         (let [[status _ body] (client-call origin "GET" (str "/challenge/" page-id) nil)]
           (when (= 200 status)
@@ -229,7 +248,7 @@
 (defn- test-proof [label id change]
   (let [row (get @(:requests (g/get :broker)) id)
         key (or (g/get-in [:keys label]) (auth/create label))]
-    (auth/assertion key (approval/challenge (merge row (dissoc change :client-origin)))
+    (auth/assertion key (approval/challenge (merge (assoc row :length (:requested-length row)) (dissoc change :client-origin)))
                     (or (:client-origin change) (g/get :origin)))))
 
 (defn- submit! [id proof]

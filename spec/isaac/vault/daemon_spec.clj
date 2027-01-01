@@ -196,15 +196,15 @@
 
 (describe "Waiting requests page"
   (it "serves the same headers as approval HTML, including on a navigation with no Origin"
-    (with-redefs [broker/pending (constantly [])
-                  broker/pending-request (constantly {:summary "log in to orchard" :expires "2026-12-29T12:05:00Z"
-                                                      :passkey-duration "Passkey approval is for this request only."})]
-      (let [headers {"Host" ["approval.example:8443"]}
-            get! #(sut/client-response nil ORIGIN "GET" % headers (constantly nil))
-            [status list-headers html] (get! "/")]
-        (should= 200 status)
-        (should= (second (get! "/approval/req-1")) list-headers)
-        (should-contain "No requests are waiting" html))))
+    (with-daemon {}
+      (fn [{:keys [broker]} _]
+        (let [id (:id (broker/request! broker "login" {:site "orchard"}))
+              headers {"Host" ["approval.example:8443"]}
+              get! #(sut/client-response broker ORIGIN "GET" % headers (constantly nil))
+              [status list-headers html] (get! "/")]
+          (should= 200 status)
+          (should= (second (get! (str "/approval/" id))) list-headers)
+          (should-contain "Waiting" html)))))
 
   (it "does not serve the list for a mismatched or ambiguous authority or Origin"
     (let [respond #(first (sut/client-response nil ORIGIN "GET" "/" % (constantly nil)))]

@@ -2,6 +2,7 @@
   (:require [clojure.edn :as edn]
             [isaac.vault.approval :as approval]
             [isaac.vault.integrity :as integrity]
+            [isaac.vault.length :as length]
             [isaac.vault.store :as store]))
 
 (defn- tag [key id action site state body]
@@ -35,31 +36,36 @@
     :per-use request-expires
     :lease (+ now (* 1000 lease-seconds))))
 
-(defn- authorization [grant]
-  (assoc (select-keys grant [:credential :expires-at]) :id (get-in grant [:envelope :id])))
+(defn- effective [{:keys [policy length]}] (length/effective-policy policy length))
 
-(defn issue-and-claim! [tx key {:keys [id action params policy expires] :as envelope} proof verified now]
-  (let [site (:site params)
+(defn- authorization [{:keys [credential expires-at envelope]}]
+  {:id (:id envelope) :credential credential :expires-at expires-at :tier (:tier (effective envelope))})
+
+(defn issue-and-claim! [tx key {:keys [id action params expires] :as envelope} proof verified now]
+  (let [terms (effective envelope)
+        expiry (absolute-expiry now terms expires)
+        site (:site params)
         state "active"
         body (integrity/encode-edn {:envelope envelope :proof proof :credential (:credential verified)
-                                   :prior-count (:prior-count verified) :granted-at now
-                                   :expires-at (absolute-expiry now policy expires)})
+                                   :prior-count (:prior-count verified) :granted-at now :expires-at expiry})
         row {:id id :action action :site site :state state :body body :tag (tag key id action site state body)}]
     (store/execute! tx ["INSERT INTO grants (id,action,site,state,body,tag) VALUES (?,?,?,?,?,?)"
                        id action site state body (:tag row)])
-    (when (or (not (and (= :per-use (:tier policy)) (not= "call" action))) (change-state! tx key row "spent"))
-      {:id id :credential (:credential verified) :expires-at (absolute-expiry now policy expires)})))
+    (when (and (= :per-use (:tier terms)) (not= "call" action)) (change-state! tx key row "spent"))
+    (when (not= "call" action) (store/record-grant-use! tx id now))
+    (authorization {:credential (:credential verified) :expires-at expiry :envelope envelope})))
 
 (defn- verify-grant [verifier {:keys [id action site body]}]
   (try
     (let [{:keys [envelope proof credential prior-count granted-at expires-at] :as grant} (edn/read-string body)
-          {:keys [policy params expires]} envelope
+          {:keys [params expires]} envelope
+          terms (effective envelope)
           verdict (approval/verify verifier (approval/challenge envelope) proof prior-count)]
       (when (and (= [id action site] [(:id envelope) (:action envelope) (:site params)])
                  (= (:origin verifier) (:origin envelope))
                  (integer? prior-count) (<= 0 prior-count)
                  (integer? granted-at) (< granted-at expires)
-                 (= expires-at (absolute-expiry granted-at policy expires))
+                 terms (= expires-at (absolute-expiry granted-at terms expires))
                  (= credential (:credential verdict)) (some? credential))
         grant))
     (catch Exception _ nil)))
@@ -79,15 +85,17 @@
             (store/query tx [(str "SELECT * FROM grants WHERE action = ? AND site = ? AND state = 'active' "
                                   "ORDER BY rowid DESC") action (:site params)])))
 
-(defn reusable! [tx key verifier {:keys [policy] :as intent} now]
+(defn reusable! [tx key verifier intent now]
   (when-let [row (active! tx key verifier intent now)]
-    (when (or (not= :per-use (:tier policy)) (change-state! tx key row "spent"))
+    (when (or (not= :per-use (get-in row [:authorization :tier])) (change-state! tx key row "spent"))
+      (store/record-grant-use! tx (:id row) now)
       (:authorization row))))
 
-(defn claim-call! [tx key verifier {:keys [policy] :as intent} now id]
+(defn claim-call! [tx key verifier intent now id]
   (when-let [row (eligible tx key verifier intent now
                            (store/query tx ["SELECT * FROM grants WHERE id = ? AND state = 'active'" id]))]
-    (when (or (not= :per-use (:tier policy)) (change-state! tx key row "spent"))
+    (when (or (not= :per-use (get-in row [:authorization :tier])) (change-state! tx key row "spent"))
+      (store/record-grant-use! tx (:id row) now)
       (:authorization row))))
 
 (defn revoke! [tx key id]
@@ -110,9 +118,22 @@
                                             action site])))
           0 selectors))
 
+(defn- verified-row [tx key verifier id]
+  (when-let [row (first (store/query tx ["SELECT * FROM grants WHERE id = ? AND state IN ('active','spent')" id]))]
+    (when (matches-tag? key row) (verify-grant verifier row))))
+
 (defn usable? [tx key verifier {:keys [id credential expires-at]} now]
   (and (< now expires-at)
        (or (nil? credential)
-           (and (some #(= credential (:id %)) (vals (:entries verifier)))
-                (when-let [row (first (store/query tx ["SELECT * FROM grants WHERE id = ? AND state IN ('active','spent')" id]))]
-                  (matches-tag? key row))))))
+           (= credential (:credential (verified-row tx key verifier id))))))
+
+(defn approved [tx key verifier policy now in-use]
+  (let [counts (store/grant-uses-today tx now)]
+    (into []
+          (keep (fn [{:keys [id action site state] :as row}]
+                  (when-let [{:keys [envelope granted-at expires-at]} (and (matches-tag? key row) (verify-grant verifier row))]
+                    (let [ends (if (= "spent" state) (get in-use id 0) expires-at)]
+                      (when (and (= (get policy [action site]) (:policy envelope)) (<= granted-at now) (< now ends))
+                        {:id id :action action :site site :granted-at granted-at :expires-at ends
+                         :tier (:tier (effective envelope)) :uses (get counts id 0)})))))
+          (store/query tx ["SELECT * FROM grants WHERE state IN ('active','spent') ORDER BY rowid DESC"]))))

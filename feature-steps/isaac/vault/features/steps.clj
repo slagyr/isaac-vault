@@ -64,3 +64,7 @@
 (defwhen "the agent asks through Isaac's vault tool:" helpers/request-through-tool!)
 (defwhen "the client denies \"{id:string}\" from the approval page" helpers/deny-from-page!)
 (defthen "the tool answer has:" helpers/tool-answer)
+
+(defwhen "key \"{label:string}\" approves \"{id:string}\" for \"{length:string}\"" helpers/approve-for!)
+(defwhen "the client opens the page \"{path:string}\"" helpers/open-path!)
+(defwhen "the client ends the approval of \"{id:string}\"" helpers/end-approval!)
