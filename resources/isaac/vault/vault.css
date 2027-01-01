@@ -52,7 +52,7 @@ a { color: inherit; }
 .back { display: inline-flex; align-items: center; gap: 2px; min-height: 44px; margin-left: -6px; color: var(--soft); text-decoration: none; font: 600 16px var(--round); }
 .request { padding-bottom: 20px; }
 .request .site { font-size: 26px; }
-.facts { display: grid; gap: 10px; margin: 20px 0; }
+.facts { display: grid; gap: 8px; margin: 16px 0; }
 .facts div { display: grid; }
 .facts dt { color: var(--soft); font-size: 15px; }
 .facts dd { font-weight: 600; overflow-wrap: anywhere; }
@@ -65,7 +65,9 @@ a { color: inherit; }
 .choices span { display: grid; place-items: center; min-height: 48px; padding: 4px 8px; border: 1px solid var(--line); border-radius: 12px; font: 650 16px var(--round); text-align: center; }
 .choices input:checked + span { border: 2px solid var(--ink); background: var(--board); }
 .choices input:focus-visible + span { outline: 3px solid var(--brass); outline-offset: 2px; }
-.actions { display: grid; gap: 10px; margin-top: 20px; }
+.actions { display: grid; gap: 10px; margin-top: 16px; }
+.actions:not(.one) { grid-template-columns: 2fr 1fr; }
+.actions button { padding: 0 10px; }
 button, .button { display: inline-flex; align-items: center; justify-content: center; gap: 10px; min-height: 54px; padding: 0 20px;
   border-radius: 14px; border: 1px solid transparent; font: 700 18px var(--round); color: var(--ink); background: transparent; text-decoration: none; cursor: pointer; }
 .approve, .button { background: var(--go); color: var(--go-ink); }
@@ -111,7 +113,7 @@ progress::-moz-progress-bar { background: var(--go); }
 
 @media (min-width: 700px) {
   body { padding-bottom: 32px; }
-  .top { display: flex; align-items: center; justify-content: space-between; padding-top: 16px; }
+  .top { max-width: 760px; display: flex; align-items: center; justify-content: space-between; padding-top: 16px; }
   .tabs { position: static; background: none; border: 0; gap: 4px; }
   .tabs a { display: flex; align-items: center; gap: 8px; min-height: 44px; padding: 0 12px; border-radius: 12px; font-size: 15px; }
   .tabs a[aria-current] { background: var(--tag); box-shadow: inset 0 0 0 1px var(--line); }
@@ -120,5 +122,4 @@ progress::-moz-progress-bar { background: var(--go); }
   .tabs .tab-icon:has(.count) .icon { display: none; }
   .count { position: static; }
   .choices { grid-template-columns: repeat(4, 1fr); }
-  .actions:not(.one) { grid-template-columns: 2fr 1fr; }
 }

@@ -126,7 +126,7 @@
        (if (= :approved state)
          [:div {:class "done" :role "status"} [:span {:class "seal"} (icon :check)] [:p {:class "big"} "Approved"] [:p until]]
          [:div
-          (facts [["Asked by" (str by " on " isaac)] ["Asked" asked] ["Goes to" address] ["May" may] (when open? ["Time left" left])])
+          (facts [["Asked by" (str by " on " isaac)] ["When" (if open? (str asked ", " left " left") asked)] ["Goes to" address] ["May" may]])
           (when open? (lengths request))])
        (when-let [[k text] (NOTICE state)] [:p {:class (str "notice " (name state)) :role "status"} (icon k) text])
        (when open?
