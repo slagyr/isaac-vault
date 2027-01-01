@@ -49,22 +49,30 @@
                                       "click" {"ok" true}
                                       "finish" {"session" {"cookies" [] "origins" []} "address" "https://orchard.example/entries"}))])
 
-  (it "requests login without sending turn metadata to the broker"
+  (it "requests login with only the caller crew name from turn metadata"
     (doseq [args [{"action" "login" "site" "fixture"} {:action "login" :site "fixture"}]]
       (should= "{\"id\":\"req-19\",\"status\":\"approved\"}"
                (execute-for-turn "vault__request" sut/request-tool args)))
-    (should= (repeat 2 [SOCKET {:op "request" :action "login" :params {:site "fixture"}}]) @@calls))
+    (should= (repeat 2 [SOCKET {:op "request" :action "login" :params {:site "fixture" :crew "fixture-caller"}}]) @@calls))
 
   (it "runs a Responses login with keyword arguments through the tool registry"
     (let [{:keys [name arguments]} (responses-call)]
       (should= {:action "login" :site "fixture" :max 1} arguments)
       (should= "{\"id\":\"req-19\",\"status\":\"approved\"}"
                (execute-for-turn name sut/request-tool arguments))
-      (should= [[SOCKET {:op "request" :action "login" :params {:site "fixture"}}]] @@calls)))
+      (should= [[SOCKET {:op "request" :action "login" :params {:site "fixture" :crew "fixture-caller"}}]] @@calls)))
+
+  (it "sends an optional requested length without substituting session metadata for the crew name"
+    (let [handler (:handler (sut/request-tool {:socket-path SOCKET}))]
+      (handler {"action" "login" "site" "fixture" "length" "1 day" :caller_crew :fixture-caller
+                :session_key "not-the-crew"})
+      (should= [[SOCKET {:op "request" :action "login" :params {:site "fixture" :crew "fixture-caller" :length "1 day"}}]]
+               @@calls)
+      (should= "Invalid Vault request" (handler {"action" "login" "site" "fixture" "length" "2 years"}))))
 
   (for [[tool factory args message]
         [["request" sut/request-tool {"action" "checkout" :site "fixture" "max" 10}
-          {:op "request" :action "checkout" :params {:site "fixture" :max 10}}]
+          {:op "request" :action "checkout" :params {:site "fixture" :max 10 :crew "fixture-metadata"}}]
          ["status" sut/status-tool {:id "req-19"} {:op "status" :id "req-19"}]
          ["session" sut/session-tool {"op" "click" :id "s-1" :on 1} {:op "click" :id "s-1" :on 1}]]]
     (it (str "accepts " tool " with mixed keys and strips host arguments in either form")

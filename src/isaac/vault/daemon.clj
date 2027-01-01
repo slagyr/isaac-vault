@@ -128,10 +128,10 @@
   [403 {:status "refused"}])
 
 (defn- client-reply [broker approval-origin method path hosts origins read-proof!]
-  (let [end? (and (= "POST" method) (.startsWith path "/end/"))
+  (let [same-origin-post? (and (= "POST" method) (or (.startsWith path "/end/") (.startsWith path "/challenge/")))
         registration? (and (:enrollment broker) (api/REGISTER_PATHS path))]
-    (if (or (and (or end? registration? (seq origins)) (not= [approval-origin] (vec origins)))
-            (and end? (not= [(.getAuthority (URI. approval-origin))] (vec hosts))))
+    (if (or (and (or same-origin-post? registration? (seq origins)) (not= [approval-origin] (vec origins)))
+            (and same-origin-post? (not= [(.getAuthority (URI. approval-origin))] (vec hosts))))
       (refuse-origin! broker method path)
       (try
         (let [proof (when (and (= method "POST") (or registration? (.startsWith path "/approve/") (.startsWith path "/challenge/")))

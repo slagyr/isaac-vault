@@ -62,16 +62,17 @@
 (defn- storage-state? [state]
   (and (map? state) (= #{"cookies" "origins"} (set (keys state))) (every? vector? (vals state))))
 
-(defn collect! [{:keys [executor] :as sessions} id now audit!]
+(defn collect! [{:keys [executor] :as sessions} id now authorize? audit!]
   (if-let [{:keys [context request expires]} (take! sessions id false nil)]
     (try
-      (if (<= expires now) UNKNOWN
+      (if (or (<= expires now) (not (authorize? request))) UNKNOWN
           (let [state ((:session! executor) context)
                 reply {:session state}]
             (when-not (and (storage-state? state) (< (json/utf8-size (json/write-json reply)) json/MAX_SESSION_BYTES))
               (throw (ex-info "session unavailable" {})))
-            (audit! request)
-            reply))
+            (if (authorize? request)
+              (do (audit! request) reply)
+              UNKNOWN)))
       (catch Exception _ UNKNOWN)
       (finally (close-context! executor context)))
     UNKNOWN))

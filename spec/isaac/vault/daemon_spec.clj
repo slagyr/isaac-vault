@@ -196,7 +196,7 @@
 
 (describe "Waiting requests page"
   (it "serves the same headers as approval HTML, including on a navigation with no Origin"
-    (with-daemon {}
+    (with-daemon {:policy {["login" "orchard"] {:tier :per-use :ref "fruit" :pin "https://orchard.example"}}}
       (fn [{:keys [broker]} _]
         (let [id (:id (broker/request! broker "login" {:site "orchard"}))
               headers {"Host" ["approval.example:8443"]}
@@ -216,7 +216,10 @@
         (should= 404 (respond headers)))))
 
   (it "escapes the broker summary as list text"
-    (with-redefs [broker/pending (constantly [{:id "req-1" :summary "checkout on <orchard> & farm"}])]
+    (with-redefs [broker/page-now (constantly 0)
+                  broker/waiting-rows (constantly [{:id "req-1" :action "checkout" :params {:site "<orchard> & farm" :max 10}
+                                                   :created-at 0 :expires 300000
+                                                   :policy {:tier :per-use :pin "https://orchard.example"}}])]
       (let [[_ _ html] (sut/client-response nil ORIGIN "GET" "/" {"Host" ["approval.example:8443"]} (constantly nil))]
         (should-contain "checkout on &lt;orchard&gt; &amp; farm" html)))))
 

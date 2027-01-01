@@ -1,31 +1,34 @@
 (ns isaac.vault.length)
 
-(def OPTIONS [["once" "Once" 0] ["day" "1 day" 86400] ["month" "30 days" 2592000]
-              ["year" "1 year" 31536000] ["standing" "Until I end it" Long/MAX_VALUE]])
 (def MAX_LEASE_SECONDS 31536000)
-
-(defn limit [{:keys [tier lease-seconds]}]
+(def OPTIONS [["once" "Once" 0] ["day" "1 day" 86400] ["month" "30 days" 2592000]
+              ["year" "1 year" MAX_LEASE_SECONDS] ["standing" "Until I end it" Long/MAX_VALUE]])
+(defn- limit [{:keys [tier lease-seconds]}]
   (case tier :per-use 0 :lease lease-seconds :standing Long/MAX_VALUE))
 
-(defn request-option [value]
-  (some (fn [[id label _]]
-          (when (or (= value id) (= value label) (= [value id] ["until ended" "standing"])) id))
-        OPTIONS))
+(def ^:private SECONDS (into {} (map (fn [[id _ seconds]] [id seconds])) OPTIONS))
+(def ^:private REQUEST_OPTIONS
+  (into {"until ended" "standing"}
+        (mapcat (fn [[id label _]] [[id id] [label id]]) OPTIONS)))
+
+(defn request-option [value] (get REQUEST_OPTIONS value))
 
 (defn allowed? [policy choice]
-  (or (= "policy" choice)
-      (some (fn [[id _ seconds]] (and (= id choice) (<= seconds (limit policy)))) OPTIONS)))
+  (if (= "policy" choice)
+    (= :lease (:tier policy))
+    (when-let [seconds (get SECONDS choice)] (<= seconds (limit policy)))))
 
 (defn effective-policy [policy choice]
   (cond
-    (or (nil? choice) (= "policy" choice)) policy
-    (allowed? policy choice)
-    (let [seconds (some (fn [[id _ seconds]] (when (= id choice) seconds)) OPTIONS)
-          base (dissoc policy :lease-seconds)]
-      (cond
-        (zero? seconds) (assoc base :tier :per-use)
-        (= Long/MAX_VALUE seconds) (assoc base :tier :standing)
-        :else (assoc base :tier :lease :lease-seconds seconds)))))
+    (nil? choice) policy
+    (and (= "policy" choice) (= :lease (:tier policy))) policy
+    :else (when-let [seconds (get SECONDS choice)]
+            (when (<= seconds (limit policy))
+              (let [base (dissoc policy :lease-seconds)]
+                (cond
+                  (zero? seconds) (assoc base :tier :per-use)
+                  (= Long/MAX_VALUE seconds) (assoc base :tier :standing)
+                  :else (assoc base :tier :lease :lease-seconds seconds)))))))
 
 (defn default-option [policy]
   (or (some (fn [[id _ seconds]] (when (= seconds (limit policy)) id)) OPTIONS) "policy"))
