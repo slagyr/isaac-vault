@@ -78,8 +78,8 @@
     (with-redefs [client/socket-call! (fn [_ request]
                                       (-> (api/agent @service (json/write-json request)) json/write-json json/read-json))]
       (let [status! (:handler (client/status-tool {}))]
-        (should= {"status" "approved" "result" "sign-in finished"}
-                 (json/read-json (status! {"id" "req-1"}))))))
+        (should= (repeat 2 {"status" "approved" "result" "sign-in finished"})
+                 (mapv (comp json/read-json status!) [{"id" "req-1"} {:id "req-1"}])))))
 
   (it "reports expiry without requiring the agent to use the handle again"
     (broker/approve-terminal! @service "req-1" (constantly true))
