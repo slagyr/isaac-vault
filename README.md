@@ -161,12 +161,13 @@ those at the site as well.
 
 ## Approve a request
 
-* On a phone connected to the tailnet, open `/` at the exact configured HTTPS
-  approval origin. It lists only waiting requests, with broker-written summaries
-  linking to `/approval/REQ-ID`. Confirm the action, parameters and how long
-  the passkey approval will last, then tap **Approve with passkey** or **Deny**.
-  Denying needs no passkey and never runs the action. Only the broker's own
-  content may be served there.
+* Open **Waiting** (`/`) at the exact configured HTTPS approval origin. Each
+  request shows the site, what is being asked, when the request was made, and
+  the requested length. The crew name, if shown, is self-reported by Isaac;
+  it does not determine authorization. Pick an allowed duration and choose
+  **Approve** to sign that choice with your passkey, or **Deny**. Denying
+  needs no passkey and never runs the action. Only the broker's own content
+  may be served on the approval origin.
   Keep TLS termination on the dedicated Tailscale Serve port, preserve the
   original `Host` including the port, and never route this backend from Funnel.
 * At a trusted local or SSH terminal on the broker host, run
@@ -186,24 +187,27 @@ those at the site as well.
 
 ### Reusable approvals and ending them early
 
-A passkey-approved login lease lasts the site's configured duration from the
-moment of approval, including broker downtime. A standing approval has no
-scheduled end; a per-use approval covers only that request. While a reusable
-approval is valid, **any process running as the agent user can sign in to that
-site without asking again**.
+At approval, choose **Once**, **1 day**, **30 days**, **1 year** (365 days),
+or **Until I end it**, within the site's configured maximum. A custom lease
+cap is also offered at its exact configured length. A lease starts at
+approval, and broker downtime counts. Existing approvals keep their original
+expiry across upgrade. While a reusable approval lasts, **any process running
+as the agent user can use it**.
 
-To stop new sign-ins under that approval, a trusted operator can remove that
-site's login entry from the broker's private `config.edn` (under the `broker/`
-directory of the installation) or switch it to `:per-use` and remove
-`:lease-seconds`, then restart the vault broker to load the change. With the
-macOS installer, run `sudo launchctl kickstart -k system/isaac-vault` from a
-trusted operator terminal. A different lease length, exact origin (`:pin`) or
-vault alias (`:ref`) also requires fresh approval. A policy edit does not
-delete stored grants: do not restore the old policy while an old approval
-could still be valid. To invalidate every grant signed by a particular passkey,
-including on other sites, revoke the key from a root terminal with
-`sudo isaac-vault revoke-key ID`. Neither option recalls sessions already
-handed off; end those at the destination site.
+Open **Approved** (`/approved`) to see what is still allowed, time left, and
+how many uses the broker admitted today (UTC). Counts are tracked from this
+version onward. To revoke an approval, select **End**, then **End it**. This
+revokes only that approval, closes broker-managed sign-ins, and cuts streams
+using it. It does not recall credentials already handed off as site sessions
+or undo an upstream action. End handed-off sessions at the destination site.
+
+**Anyone who can reach the approval pages can see the lists and end an
+approval, without a passkey. Only a registered passkey can approve on these
+pages.** Restrict access to the approval origin. To invalidate all grants
+signed by one passkey, revoke the key with `sudo isaac-vault revoke-key ID`.
+Policy changes still require a restart and fresh approval for the changed
+policy; they do not delete old grants. Do not restore an old policy while an
+old grant might still be valid unless you want it to be usable again.
 
 ### Isaac client module
 
@@ -216,7 +220,10 @@ summaries under `vault`; the approval relay accepts WebAuthn assertion JSON,
 **not** the terminal passphrase. `isaac vault approve REQ-ID` runs the installed
 terminal command on the same host; Isaac's remote CLI cannot run it. For the
 agent, allow `:vault/request`, `:vault/status`, `:vault/session`, and/or `:vault/call` in
-the crew's tool policy to expose the corresponding tools. These tools cannot approve. For a pending request,
+the crew's tool policy to expose the corresponding tools. These tools cannot approve.
+`vault__request` accepts an optional `length`: `once`, `1 day`, `30 days`,
+`1 year` or `until ended`. Omit it to request the site maximum. The tool
+forwards the caller crew’s name, not the session. For a pending request,
 `vault__request` returns an `approve` link alongside the request ID when an
 exact HTTPS approval origin is configured. To override the socket path,
 set `:socket-path` in their respective entries under `:tools` in Isaac's config.
@@ -252,6 +259,7 @@ executor code and SDK installation inaccessible for writes by the agent.
 
 | Key | Value |
 | --- | --- |
+| `:name` | Optional vault display name (plain text, up to 40 characters; defaults to `Isaac`). |
 | `:approval-origin` | Exact serialized HTTPS approval origin, including any non-default port, without a path or trailing slash. |
 | `:socket-path`, `:socket-group`, `:agent-user` | Dedicated Unix socket path, optional group for the agent, and expected peer account name. The socket parent must be broker-owned and not writable by the group or others. Provision group traversal to the socket but not the DB. Remove a stale socket explicitly after confirming the broker is stopped. |
 | `:client-port` | TCP port on loopback. Configure the approval relay to terminate TLS at the exact approval origin. |
@@ -260,7 +268,7 @@ executor code and SDK installation inaccessible for writes by the agent.
 | `:db-path` | SQLite file in a broker-owned mode-0700 directory. |
 | `:mac-key-file`, `:token-file` | Paths to the persistent unpadded base64url-encoded 32-byte MAC key and the read-only service account token. |
 | `:credentials` | Vector of preregistered `{:id … :label … :user-handle … :cose …}` maps. Byte values are unpadded base64url. |
-| `:policy` | Map keyed by `[action site]` strings. Each value has `:tier`, `:pin` (exact HTTPS origin), and `:ref` (vault alias). `:lease` additionally requires `:lease-seconds` from 1 to 2,592,000 seconds (30 days), inclusive. There is no default duration. Checkout accepts only `:per-use`. |
+| `:policy` | Map keyed by `[action site]` strings. Each value has `:tier`, `:pin` (exact HTTPS origin), and `:ref` (vault alias). The tier is the maximum: `:per-use` allows only once; `:lease` requires `:lease-seconds` from 1 to 31,536,000 seconds (365 days); `:standing` allows all choices. Checkout accepts only `:per-use`. |
 | `:onepassword` | Map with absolute `:node-path`, `:script-path` (SDK sidecar) and `:references` (each alias maps field keywords to `op://` references). |
 | `:browser` | Playwright configuration below. Mutually exclusive with `:executor-factory`. |
 | `:executor-factory` | Alternative trusted, zero-argument Clojure factory symbol returning the executor's `:navigate!`, `:perform!` (traditional executor) or `:guide!` (guided sign-in), and optional `:close!` functions. |

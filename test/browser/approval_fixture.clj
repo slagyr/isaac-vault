@@ -17,13 +17,22 @@
     (with-open [vault (daemon/start!
                         {:socket-path (str (.resolve dir "agent")) :db-path (str (.resolve dir "vault.db"))
                          :client-port 0 :agent-user (System/getProperty "user.name") :approval-origin origin
-                         :credentials [] :mac-key (byte-array 32)
+                         :name "Marigold" :credentials [] :mac-key (byte-array 32)
                          :enrollment {:code-hash (integrity/hash-edn code) :expires Long/MAX_VALUE}
-                         :policy {["login" "orchard"] {:tier :per-use :ref "fruit" :pin "https://orchard.example"}}
+                         :policy {["login" "orchard"] {:tier :per-use :ref "fruit" :pin "https://orchard.example"}
+                                  ["login" "garden-log"] {:tier :lease :lease-seconds 2592000 :ref "fruit"
+                                                          :pin "https://garden.example"}
+                                  ["call" "garden-queue"] {:tier :standing :ref "tasks-fixture" :pin "https://queue.example"
+                                                            :header "X-Api-Key"
+                                                            :allowed-calls [["PATCH" "/api/tasks"] ["GET" "/api/rows"]
+                                                                            ["GET" "/api/crops"] ["GET" "/api/team"]
+                                                                            ["GET" "/api/tags"] ["GET" "/api/archive"]]}}
                          :vault (constantly {:username "bibelot"})
                          :executor {:navigate! (fn [pin _] {:origin pin}) :perform! (constantly true)}})]
       (let [broker (:broker vault)
-            ids (mapv (fn [_] (:id (broker/request! broker "login" {:site "orchard"}))) (range 5))]
+            requests [["login" "garden-log"] ["login" "orchard"] ["login" "orchard"] ["login" "orchard"]
+                      ["call" "garden-queue"]]
+            ids (mapv (fn [[action site]] (:id (broker/request! broker action {:site site :crew "Bibelot"}))) requests)]
         (report! {:port (.getPort (:client-address vault)) :ids ids})
         (doseq [_ (line-seq (java.io.BufferedReader. *in*))]
           (report! {:requests (mapv #(broker/status broker %) ids)

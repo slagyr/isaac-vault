@@ -73,6 +73,7 @@
                    (str "CREATE TABLE IF NOT EXISTS grants (id TEXT PRIMARY KEY, action TEXT NOT NULL, "
                         "site TEXT NOT NULL, state TEXT NOT NULL, body TEXT, tag TEXT)")
                    "CREATE INDEX IF NOT EXISTS grants_by_action ON grants(action,site,state)"
+                   "CREATE TABLE IF NOT EXISTS grant_uses (id TEXT PRIMARY KEY, day INTEGER NOT NULL, uses INTEGER NOT NULL)"
                    "CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY, body TEXT NOT NULL, digest TEXT NOT NULL)"
                    (str "CREATE TABLE IF NOT EXISTS terminal_attempts (slot INTEGER PRIMARY KEY CHECK (slot = 1), "
                         "strikes INTEGER NOT NULL, locked_until INTEGER)")]]
@@ -80,6 +81,16 @@
       (transaction! conn migrate-approvers!)
       conn
       (catch Exception e (.close conn) (throw e)))))
+
+(defn- utc-day [millis] (Math/floorDiv (long millis) 86400000))
+
+(defn record-grant-use! [tx id now]
+  (execute! tx [(str "INSERT INTO grant_uses (id,day,uses) VALUES (?,?,1) ON CONFLICT(id) DO UPDATE "
+                     "SET uses = CASE WHEN day = excluded.day THEN uses + 1 ELSE 1 END, day = excluded.day")
+                id (utc-day now)]))
+
+(defn grant-uses-today [tx now]
+  (into {} (map (juxt :id :uses)) (query tx ["SELECT id, uses FROM grant_uses WHERE day = ?" (utc-day now)])))
 
 (defn terminal-attempts [conn]
   (locking conn

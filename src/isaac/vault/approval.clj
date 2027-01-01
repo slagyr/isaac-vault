@@ -19,13 +19,14 @@
            (= origin (str "https://" (.getHost uri) (when (pos? (.getPort uri)) (str ":" (.getPort uri)))))))
     (catch Exception _ false)))
 
-(defn challenge [{:keys [id action params nonce expires origin policy]}]
+(defn challenge [{:keys [id action params nonce expires origin policy length]}]
   (integrity/hash-edn (cond-> ["isaac-vault/approval/v1" id action (into (sorted-map) params) nonce expires origin
                               (mapv #(get policy %) [:tier :lease-seconds :ref :pin])]
                        (= "call" action) (conj (mapv #(get policy %) [:header :prefix :allowed-calls :calls-per-minute]))
-                       (and (= "call" action) (contains? policy :forward-headers)) (conj (:forward-headers policy)))))
+                       (and (= "call" action) (contains? policy :forward-headers)) (conj (:forward-headers policy))
+                       (some? length) (conj ["length" length]))))
 
-(defn- duration-text [seconds]
+(defn duration-text [seconds]
   (let [duration (Duration/ofSeconds seconds)
         parts [[(.toDays duration) "day"] [(.toHoursPart duration) "hour"]
                [(.toMinutesPart duration) "minute"] [(.toSecondsPart duration) "second"]]]

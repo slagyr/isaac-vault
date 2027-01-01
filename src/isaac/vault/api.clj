@@ -6,7 +6,7 @@
             [isaac.vault.request :as request]
             [isaac.vault.session :as session]))
 
-(def PARAMS {"site" :site "max" :max})
+(def PARAMS {"site" :site "max" :max "length" :length "crew" :crew})
 (def INVALID {:error "invalid request"})
 (def UNAVAILABLE {:error "broker unavailable"})
 
@@ -49,16 +49,30 @@
 (defn- client-result [status]
   [(if (= "refused" status) 403 200) {:status status}])
 
+(defn- challenge-result [options]
+  (if options [200 (json/read-json options)] [404 {:error "not found"}]))
+
+(defn- approve-result [broker id body raw]
+  (cond
+    (and (map? body) (= #{"length" "proof"} (set (keys body))) (string? (get body "length")) (map? (get body "proof")))
+    (broker/approve! broker id (get body "length") (json/write-json (get body "proof")))
+    (and (map? body) (not (or (contains? body "length") (contains? body "proof")))) (broker/approve! broker id raw)
+    :else "refused"))
+
 (defn client [broker method path proof]
   (try
-    (let [[_ op id] (re-matches #"/(challenge|approve|deny)/(req-[1-9][0-9]{0,18})" path)]
+    (let [[_ op id] (re-matches #"/(challenge|approve|deny|end)/(req-[1-9][0-9]{0,18})" path)]
       (cond
         (= ["GET" "/pending"] [method path]) [200 (broker/pending broker)]
-        (= ["GET" "challenge"] [method op]) (if-let [options (broker/challenge-options broker id)]
-                                                [200 (json/read-json options)] [404 {:error "not found"}])
-        (= ["POST" "approve"] [method op]) (client-result (if (map? (parse proof))
-                                                             (broker/approve! broker id proof) "refused"))
+        (= ["GET" "challenge"] [method op]) (challenge-result (broker/challenge-options broker id))
+        (= ["POST" "challenge"] [method op])
+        (let [body (parse proof) choice (get body "length")]
+          (if-let [options (when (and (map? body) (= #{"length"} (set (keys body))) (string? choice))
+                             (broker/challenge-options broker id choice))]
+            (challenge-result options) (client-result "refused")))
+        (= ["POST" "approve"] [method op]) (client-result (approve-result broker id (parse proof) proof))
         (= ["POST" "deny"] [method op]) (client-result (broker/deny! broker id))
+        (= ["POST" "end"] [method op]) (do (broker/revoke-grant! broker id) (client-result "ended"))
         :else [404 {:error "not found"}]))
     (catch Exception _ [503 UNAVAILABLE])))
 

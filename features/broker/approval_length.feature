@@ -1,4 +1,3 @@
-@wip
 Feature: Approval length — the approver chooses how long, and can end it
   A request says which crew asks and for how long. The approver may pick
   another length before approving, up to the longest the site's policy

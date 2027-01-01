@@ -1,5 +1,7 @@
 {:tasks
- {spec {:doc "Run Speclj specs (JVM)"
+ {prototype {:doc "Run the loopback vault UI prototype viewer"
+              :task (apply shell "bb" "--classpath" "src" "prototypes/serve.clj" *command-line-args*)}
+  spec {:doc "Run Speclj specs (JVM)"
         :task (apply shell "clojure" "-M:test:module-test:spec" (or (seq *command-line-args*) ["spec"]))}
   features {:doc "Run gherclj scenarios; use --include-wip while implementing"
             :task (let [args *command-line-args*]

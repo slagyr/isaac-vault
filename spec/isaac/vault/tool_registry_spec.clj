@@ -11,16 +11,16 @@
 
 (def SOCKET "/fixture/agent.sock")
 
-(def TURN-ARGS
-  {"session_key" "fixture-session"
-   "caller_crew" "fixture-caller"
-   "turn_cwd" "/fixture/work"
-   "request_id" "fixture-turn"
+(def TURN-CONTEXT
+  {:session-key "fixture-session"
+   :caller-crew "fixture-caller"
+   :turn-cwd "/fixture/work"
+   :request-id "fixture-turn"
    :progress! (fn [_] (throw (AssertionError. "Vault should not call the progress callback")))})
 
 (defn- execute-for-turn [tool-name factory args]
   (tools/register! (assoc (factory {:socket-path SOCKET}) :name tool-name))
-  (:result (tools/execute tool-name (merge args TURN-ARGS) #{tool-name} nil {:timeout-ms 5000})))
+  (:result (tools/execute tool-name args #{tool-name} nil {:timeout-ms 5000} {:host-context TURN-CONTEXT})))
 
 (defn- responses-call []
   (let [item {:type "function_call" :id "fc-1" :name "vault__request"}
@@ -49,22 +49,35 @@
                                       "click" {"ok" true}
                                       "finish" {"session" {"cookies" [] "origins" []} "address" "https://orchard.example/entries"}))])
 
-  (it "requests login without sending turn metadata to the broker"
+  (it "requests login with only the caller crew name from turn metadata"
     (doseq [args [{"action" "login" "site" "fixture"} {:action "login" :site "fixture"}]]
       (should= "{\"id\":\"req-19\",\"status\":\"approved\"}"
                (execute-for-turn "vault__request" sut/request-tool args)))
-    (should= (repeat 2 [SOCKET {:op "request" :action "login" :params {:site "fixture"}}]) @@calls))
+    (should= (repeat 2 [SOCKET {:op "request" :action "login" :params {:site "fixture" :crew "fixture-caller"}}]) @@calls))
 
   (it "runs a Responses login with keyword arguments through the tool registry"
     (let [{:keys [name arguments]} (responses-call)]
       (should= {:action "login" :site "fixture" :max 1} arguments)
       (should= "{\"id\":\"req-19\",\"status\":\"approved\"}"
                (execute-for-turn name sut/request-tool arguments))
-      (should= [[SOCKET {:op "request" :action "login" :params {:site "fixture"}}]] @@calls)))
+      (should= [[SOCKET {:op "request" :action "login" :params {:site "fixture" :crew "fixture-caller"}}]] @@calls)))
+
+  (it "passes the requested length and trusted crew, ignoring a crew name supplied by the model"
+    (execute-for-turn "vault__request" sut/request-tool
+                      {"action" "login" "site" "fixture" "length" "1 day" :caller_crew "model-claim"})
+    (should= [[SOCKET {:op "request" :action "login" :params {:site "fixture" :crew "fixture-caller" :length "1 day"}}]]
+             @@calls)
+    (should= "Invalid Vault request"
+             (execute-for-turn "vault__request" sut/request-tool {"action" "login" "site" "fixture" "length" "2 years"})))
+
+  (it "declares only caller-crew for request and no host context for the other tools"
+    (should= [:caller-crew] (:context (sut/request-tool {})))
+    (doseq [factory [sut/status-tool sut/session-tool sut/call-tool]]
+      (should-be-nil (:context (factory {})))))
 
   (for [[tool factory args message]
         [["request" sut/request-tool {"action" "checkout" :site "fixture" "max" 10}
-          {:op "request" :action "checkout" :params {:site "fixture" :max 10}}]
+          {:op "request" :action "checkout" :params {:site "fixture" :max 10 :crew "fixture-metadata"}}]
          ["status" sut/status-tool {:id "req-19"} {:op "status" :id "req-19"}]
          ["session" sut/session-tool {"op" "click" :id "s-1" :on 1} {:op "click" :id "s-1" :on 1}]]]
     (it (str "accepts " tool " with mixed keys and strips host arguments in either form")

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {execFile, spawn} from 'node:child_process';
 import {once} from 'node:events';
-import {mkdtemp, readFile, rm} from 'node:fs/promises';
+import {mkdir, mkdtemp, readFile, rm} from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import {join} from 'node:path';
@@ -13,6 +13,8 @@ import {chromium, webkit} from '../../adapters/playwright/node_modules/playwrigh
 const CODE = 'local-browser-fixture';
 const ACTION_TIMEOUT = 10_000;
 const VAULT_REFUSAL = 'The request was refused by the vault.';
+const ANSWERED = 'This request was already answered elsewhere.';
+const SCREENSHOTS = process.env.VAULT_SCREENSHOTS;
 const PROMPT_FAILURE = 'The passkey prompt did not finish.';
 const origins = new Map();
 let scratch, relay, origin, child, exited, readLine, port, ids;
@@ -78,13 +80,13 @@ async function withBrowser(engine, exercise) {
 }
 
 async function statusIs(page, value) {
-  await page.waitForFunction(expected => document.querySelector('#status').textContent === expected, value);
+  await page.getByRole('status').filter({hasText: value}).first().waitFor();
 }
 
 async function postFromPage(page, button, path, expectedStatus) {
   const [reply] = await Promise.all([
     page.waitForResponse(r => r.url() === origin + path && r.request().method() === 'POST'),
-    page.locator(button).click(),
+    typeof button === 'function' ? button() : page.locator(button).click(),
   ]).catch(async cause => {
     const status = await page.locator('#status').textContent();
     throw new Error(`${path} did not complete (page status: ${JSON.stringify(status)})`, {cause});
@@ -96,6 +98,51 @@ async function postFromPage(page, button, path, expectedStatus) {
 async function snapshot() {
   child.stdin.write('\n');
   return readFixture();
+}
+
+async function capture(page, engine, name) {
+  if (!SCREENSHOTS) return;
+  await mkdir(SCREENSHOTS, {recursive: true});
+  for (const [device, viewport] of Object.entries({phone: {width: 320, height: 700}, desktop: {width: 1100, height: 760}})) {
+    await page.setViewportSize(viewport);
+    for (const colorScheme of ['light', 'dark']) {
+      await page.emulateMedia({colorScheme});
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), viewport.width);
+      await page.screenshot({path: join(SCREENSHOTS, `${engine}-${name}-${device}-${colorScheme}.png`), fullPage: true});
+    }
+  }
+}
+
+async function actionsClearOfTabs(page) {
+  const tabs = await page.getByRole('navigation', {name: 'Vault'}).boundingBox();
+  for (const id of ['#approve', '#deny']) {
+    const box = await page.locator(id).boundingBox();
+    assert.ok(box.y >= 0 && box.y + box.height <= tabs.y, `${id} must be fully above the tabs`);
+  }
+}
+
+for (const engine of [chromium, webkit]) {
+  test(`${engine.name()} keeps the approval buttons reachable on a 320 × 700 phone`, async () => {
+    await withBrowser(engine, async (_, page) => {
+      await page.setViewportSize({width: 320, height: 700});
+      await page.goto(`${origin}/approval/${ids[0]}`);
+      assert.equal(await page.getByRole('radio').count(), 3);
+      await actionsClearOfTabs(page);
+      assert.equal(await page.locator('dd').allTextContents().then(facts => facts[0]), 'Bibelot');
+      assert.equal(await page.getByText('Sign in', {exact: true}).count(), 2);
+      assert.equal(await page.getByText(/Site maximum:/).count(), 0);
+
+      await page.goto(`${origin}/approval/${ids[4]}`);
+      assert.equal(await page.getByRole('radio').count(), 5);
+      const list = page.getByRole('list');
+      assert.deepEqual(await list.getByRole('listitem').allTextContents(), [
+        'PATCH /api/tasks', 'GET /api/rows', 'GET /api/crops', 'GET /api/team', 'GET /api/tags', 'and 1 more',
+      ]);
+      await page.locator('#deny').evaluate(node => node.scrollIntoView({block: 'end'}));
+      await actionsClearOfTabs(page);
+      if (engine === webkit) await capture(page, 'webkit', 'choose-calls');
+    });
+  });
 }
 
 test('Chromium enrolls a virtual passkey, approves with it, and denies a separate request', async () => {
@@ -111,10 +158,32 @@ test('Chromium enrolls a virtual passkey, approves with it, and denies a separat
     await page.locator('button[type=submit]').click();
     await statusIs(page, 'Passkey registered.');
 
-    await page.goto(`${origin}/approval/${ids[0]}`);
+    await page.goto(origin);
+    assert.equal(await page.title(), 'Waiting · Marigold vault');
+    assert.deepEqual(await page.getByRole('navigation').getByRole('link').allTextContents(), ['5Waiting', 'Approved']);
+    await capture(page, 'chromium', 'waiting');
+    await page.clock.install();
+    await page.getByRole('link', {name: /garden-log/}).click();
+    assert.equal(await page.getByRole('radio', {name: '30 days'}).isChecked(), true);
+    const day = page.getByRole('radio', {name: '1 day', exact: true});
+    await day.check();
+    await day.press('ArrowRight');
+    assert.equal(await page.getByRole('radio', {name: '30 days'}).isChecked(), true);
+    await page.getByRole('radio', {name: '30 days'}).press('ArrowLeft');
+    assert.equal(await day.isChecked(), true);
+    const tree = await page.locator('main').ariaSnapshot();
+    assert.match(tree, /group "For how long\?"/);
+    assert.match(tree, /radio "1 day" \[checked\]/);
+    const countdown = page.locator('[data-left]').first();
+    const before = await countdown.textContent();
+    await page.clock.fastForward(70000);
+    assert.notEqual(await countdown.textContent(), before);
+    await capture(page, 'chromium', 'choose');
     await postFromPage(page, '#approve', `/approve/${ids[0]}`, 200);
-    await statusIs(page, 'Approval accepted. Check the action status for the result.');
-    await page.goto(`${origin}/approval/${ids[1]}`);
+    await statusIs(page, 'Approved');
+    assert.equal(await page.getByText('For 1 day', {exact: true}).isVisible(), true);
+    await page.getByRole('link', {name: /^Next/}).click();
+    assert.equal(page.url(), `${origin}/approval/${ids[1]}`);
     await postFromPage(page, '#deny', `/deny/${ids[1]}`, 200);
     await statusIs(page, 'Request denied.');
     const {requests} = await snapshot();
@@ -135,8 +204,8 @@ test('WebKit submits Deny from the real approval page', async () => {
     await postFromPage(page, '#deny', `/deny/${ids[2]}`, 200);
     await statusIs(page, 'Request denied.');
     assert.equal((await snapshot()).requests[2].status, 'denied');
-    await postFromPage(stalePage, '#deny', `/deny/${ids[2]}`, 403);
-    await statusIs(stalePage, VAULT_REFUSAL);
+    await statusIs(stalePage, ANSWERED);
+    assert.equal(await stalePage.getByRole('button', {name: 'Deny', exact: true}).isVisible(), false);
   });
 });
 
@@ -181,5 +250,30 @@ test('WebKit displays a different message when the passkey prompt is cancelled',
     assert.equal(origins.has(`/approve/${ids[4]}`), false);
     assert.equal(await page.locator('#approve').isEnabled(), true);
     assert.equal(await page.locator('#deny').isEnabled(), true);
+  });
+});
+
+
+test('WebKit shows the live approval and ends it after keyboard confirmation', async () => {
+  await withBrowser(webkit, async (_, page) => {
+    await page.setViewportSize({width: 320, height: 760});
+    await page.goto(`${origin}/approved`);
+    assert.equal(await page.title(), 'Approved · Marigold vault');
+    await page.getByText('garden-log', {exact: true}).waitFor();
+    await page.getByText('1 today', {exact: true}).waitFor();
+    await capture(page, 'webkit', 'approved');
+    const end = page.getByRole('button', {name: 'End approval for garden-log'});
+    await end.press('Enter');
+    const keep = page.getByRole('button', {name: 'Keep'});
+    assert.equal(await keep.evaluate(node => document.activeElement === node), true);
+    await keep.press('Escape');
+    assert.equal(await end.evaluate(node => document.activeElement === node), true);
+    await end.press('Enter');
+    await capture(page, 'webkit', 'confirm');
+    assert.match(await page.locator('main').ariaSnapshot(), /group "End this approval\?"/);
+    await postFromPage(page, () => page.getByRole('button', {name: 'End it'}).press('Enter'), `/end/${ids[0]}`, 200);
+    await statusIs(page, 'Approval ended. No agent can use anything.');
+    await page.reload();
+    await page.getByText('No agent can use anything', {exact: true}).waitFor();
   });
 });

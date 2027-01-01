@@ -196,15 +196,15 @@
 
 (describe "Waiting requests page"
   (it "serves the same headers as approval HTML, including on a navigation with no Origin"
-    (with-redefs [broker/pending (constantly [])
-                  broker/pending-request (constantly {:summary "log in to orchard" :expires "2026-12-29T12:05:00Z"
-                                                      :passkey-duration "Passkey approval is for this request only."})]
-      (let [headers {"Host" ["approval.example:8443"]}
-            get! #(sut/client-response nil ORIGIN "GET" % headers (constantly nil))
-            [status list-headers html] (get! "/")]
-        (should= 200 status)
-        (should= (second (get! "/approval/req-1")) list-headers)
-        (should-contain "No requests are waiting" html))))
+    (with-daemon {:policy {["login" "orchard"] {:tier :per-use :ref "fruit" :pin "https://orchard.example"}}}
+      (fn [{:keys [broker]} _]
+        (let [id (:id (broker/request! broker "login" {:site "orchard"}))
+              headers {"Host" ["approval.example:8443"]}
+              get! #(sut/client-response broker ORIGIN "GET" % headers (constantly nil))
+              [status list-headers html] (get! "/")]
+          (should= 200 status)
+          (should= (second (get! (str "/approval/" id))) list-headers)
+          (should-contain "Waiting" html)))))
 
   (it "does not serve the list for a mismatched or ambiguous authority or Origin"
     (let [respond #(first (sut/client-response nil ORIGIN "GET" "/" % (constantly nil)))]
@@ -216,7 +216,10 @@
         (should= 404 (respond headers)))))
 
   (it "escapes the broker summary as list text"
-    (with-redefs [broker/pending (constantly [{:id "req-1" :summary "checkout on <orchard> & farm"}])]
+    (with-redefs [broker/page-now (constantly 0)
+                  broker/waiting-rows (constantly [{:id "req-1" :action "checkout" :params {:site "<orchard> & farm" :max 10}
+                                                   :created-at 0 :expires 300000
+                                                   :policy {:tier :per-use :pin "https://orchard.example"}}])]
       (let [[_ _ html] (sut/client-response nil ORIGIN "GET" "/" {"Host" ["approval.example:8443"]} (constantly nil))]
         (should-contain "checkout on &lt;orchard&gt; &amp; farm" html)))))
 
