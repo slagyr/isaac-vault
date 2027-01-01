@@ -192,7 +192,10 @@
 (defn- complete! [{:keys [lock requests executor issue-handle! sessions] :as broker}
                   {:keys [id policy authorized-at action] :as request}]
   (let [tickets (atom {})
-        row (assoc request :secret-tickets tickets)
+        row (cond-> (assoc request :secret-tickets tickets)
+              ;; The request deadline limits claiming a per-use approval, not the claimed sign-in.
+              (and (= "login" action) (= :per-use (:tier policy)) (get-in request [:authorization :credential]))
+              (assoc-in [:authorization :expires-at] (+ authorized-at session/LIFETIME_MS)))
         published? (volatile! false)
         ended! #(end-browser-use! broker row (not= :finished %))
         retain! (fn [handle context result guided?]

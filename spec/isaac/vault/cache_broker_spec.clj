@@ -38,7 +38,8 @@
   (with options {:db-path ":memory:" :approval-origin ORIGIN :clock #(deref @clock)
                  :mac-key (byte-array 32) :issue-handle! (constantly "s-1")
                  :policy (merge (into {} (map (fn [[site seconds]] [["call" site] (call-policy seconds)])) APPROVALS)
-                                {["login" "orchard"] {:tier :lease :lease-seconds 30 :ref "fruit" :pin "https://fruit.example"}})
+                                {["login" "orchard"] {:tier :lease :lease-seconds 30 :ref "fruit" :pin "https://fruit.example"}
+                                 ["login" "grove"] {:tier :per-use :ref "fruit" :pin "https://fruit.example"}})
                  :vault (fn [ref fields]
                           (swap! @reads conj [ref (set fields)])
                           (zipmap fields (repeat @@value)))
@@ -154,6 +155,38 @@
     (ask! @service "login" "orchard")
     (guide! @service "fill" "password")
     (should= 1 (count @@reads)))
+
+  (it "refuses an unclaimed sign-in approval at the five-minute request deadline"
+    (let [login (ask! @service "login" "grove")
+          challenge (get-in (json/read-json (broker/challenge-options @service login)) ["publicKey" "challenge"])
+          proof (auth/assertion @first-key challenge ORIGIN)]
+      (swap! @clock #(.plusSeconds % 300))
+      (should= "refused" (broker/approve! @service login proof))))
+
+  (context "a per-use sign-in approved at 4:30"
+    (with login (ask! @service "login" "grove"))
+    (before
+      (let [id @login]
+        (swap! @clock #(.plusSeconds % 270))
+        (approve! @service @first-key id)))
+
+    (it "remembers fills until five minutes after approval, not five minutes after the request"
+      (swap! @clock #(.plusSeconds % 60))
+      (should= {"ok" true} (guide! @service "fill" "password"))
+      (swap! @clock #(.plusSeconds % 239))
+      (should= {"ok" true} (guide! @service "fill" "password"))
+      (should= ["orchard-credential" "orchard-credential"] @@filled)
+      (should= [["fruit" #{:password}]] @@reads)
+      (swap! @clock #(.plusSeconds % 1))
+      (should= {:error "unknown session"} (guide! @service "fill" "password")))
+
+    (it "still stops filling on revocation after the request deadline"
+      (swap! @clock #(.plusSeconds % 60))
+      (should= {"ok" true} (guide! @service "fill" "password"))
+      (should (broker/revoke-grant! @service @login))
+      (should= {:error "unknown session"} (guide! @service "fill" "password"))
+      (should= ["orchard-credential"] @@filled))
+    )
 
   (it "refuses another fill after revocation even if a second approval retains the same alias"
     (let [login (ask! @service "login" "orchard")]
