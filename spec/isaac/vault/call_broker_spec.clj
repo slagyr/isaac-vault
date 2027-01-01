@@ -2,11 +2,16 @@
   (:require [isaac.vault.api :as api]
             [isaac.vault.authenticator :as auth]
             [isaac.vault.broker :as sut]
+            [isaac.vault.https-fixture :as https]
+            [isaac.vault.integrity :as integrity]
+            [isaac.vault.enrollment :as enrollment]
             [isaac.vault.json :as json]
             [isaac.vault.page :as page]
             [isaac.vault.store :as store]
             [speclj.core :refer :all])
-  (:import (java.time Instant)))
+  (:import (java.nio.file Files)
+           (java.nio.file.attribute FileAttribute)
+           (java.time Instant)))
 
 (def ORIGIN "https://approve.example")
 (def POLICY {:tier :lease :lease-seconds 60 :pin "https://orchard.example" :ref "test-alias" :header "x-api-key"
@@ -67,4 +72,127 @@
   (it "refuses call config that could send to an unverified origin"
     (should-throw clojure.lang.ExceptionInfo "invalid broker configuration"
                   (sut/open! (assoc @options :policy {["call" "orchard"] (assoc POLICY :pin "http://example.invalid")}))))
+
+  (it "separates call and approval limits, limits only this site, and leaves bodies and queries out of audit"
+    (let [hits (atom [])
+          {:keys [origin service]} (https/start! (fn [exchange]
+                                                   (swap! hits conj (.getFirst (.getRequestHeaders exchange) "x-api-key"))
+                                                   (https/send! exchange 204 {} nil)))
+          settings (assoc POLICY :pin origin :calls-per-minute 1 :tier :standing)
+          settings (dissoc settings :lease-seconds)
+          options (assoc @options :call-transport {:ssl (https/trust)} :per-action-per-minute 1
+                         :policy {["call" "orchard"] settings ["call" "garden"] settings})]
+      (with-open [_ service broker (sut/open! options)]
+        (invoke! broker {})
+        (approve! broker @phone "req-1")
+        (let [call #(invoke! broker {:path "/v1/tasks?never-audit-query" :body {:marker "never-audit-body"}})]
+          (should= 204 (:code (call)))
+          (should= {:error "call rate limited"} (call))
+          (swap! @clock #(.plusSeconds % 3))
+          (should= {:error "rate limited"} (invoke! broker {:site "garden"}))
+          (should= ["sample-credential"] @hits)
+          (should= {:event :call/answered :site "orchard" :method "PATCH" :path "/v1/tasks" :code 204}
+                   (first (filter #(= :call/answered (:event %)) (store/audit-events (:conn broker)))))
+          (let [audit (pr-str (store/audit-events (:conn broker)))]
+            (doseq [value ["sample-credential" "never-audit-query" "never-audit-body"]]
+              (should-not-contain value audit)))
+          (swap! @clock #(.plusSeconds % 57))
+          (should= 204 (:code (call)))
+          (should= {:id "req-2" :status "pending"} (invoke! broker {:site "garden"}))
+          (approve! broker @phone "req-2")
+          (should= 204 (:code (invoke! broker {:site "garden"})))
+          (should= 3 (count @hits))))))
+
+  (it "stops at the send boundary if the grant is revoked while reading the key"
+    (let [hits (atom 0)
+          {:keys [origin service]} (https/start! #(do (swap! hits inc) (https/send! % 200 {} "ok")))
+          b (atom nil)
+          options (assoc @options :policy {["call" "orchard"] (assoc POLICY :pin origin)}
+                         :call-transport {:ssl (https/trust)}
+                         :vault (fn [_ _] (sut/revoke-grant! @b "req-1") {:key "sample-credential"}))]
+      (with-open [_ service broker (sut/open! options)]
+        (reset! b broker)
+        (invoke! broker {})
+        (approve! broker @phone "req-1")
+        (should= {:error "call not authorized"} (invoke! broker {}))
+        (should= 0 @hits))))
+
+  (it "rejects an old approval when the operator changes call policy across a restart"
+    (let [path (Files/createTempFile "vault-call-policy-" ".db" (make-array FileAttribute 0))
+          options (assoc @options :db-path (str path))]
+      (try
+        (with-open [broker (sut/open! options)]
+          (invoke! broker {})
+          (approve! broker @phone "req-1"))
+        (with-open [broker (sut/open! (assoc-in options [:policy ["call" "orchard"] :header] "x-different-key"))]
+          (should= {:id "req-2" :status "pending"} (invoke! broker {}))
+          (should= [] @@reads))
+        (finally (Files/deleteIfExists path)))))
+
+  (it "invalidates a standing grant when its passkey is revoked"
+    (let [settings (-> POLICY (assoc :tier :standing) (dissoc :lease-seconds))
+          registration (:registration @phone)]
+      (with-open [broker (sut/open! (assoc @options :policy {["call" "orchard"] settings} :credentials []
+                                           :enrollment {:code-hash (integrity/hash-edn "fixture") :expires Long/MAX_VALUE}))]
+        (store/enroll-key! (:conn broker) registration)
+        (invoke! broker {})
+        (should= "approved" (approve! broker @phone "req-1"))
+        (should (enrollment/revoke! (:conn broker) (:id registration)))
+        (should= {:id "req-2" :status "pending"} (invoke! broker {}))
+        (should= [] @@reads))))
+
+  (it "consumes a per-use approval only once, even on parallel calls"
+    (let [hits (atom 0)
+          {:keys [origin service]} (https/start! #(do (swap! hits inc) (https/send! % 200 {} "ok")))
+          settings (-> POLICY (assoc :pin origin :tier :per-use) (dissoc :lease-seconds))]
+      (with-open [_ service broker (sut/open! (assoc @options :policy {["call" "orchard"] settings}
+                                                     :call-transport {:ssl (https/trust)}))]
+        (invoke! broker {})
+        (approve! broker @phone "req-1")
+        (let [go (promise)
+              calls (vec (repeatedly 2 #(future @go (invoke! broker {}))))]
+          (deliver go true)
+          (should= 1 (count (filter #(= 200 (:code %)) (map #(deref % 5000 nil) calls))))
+          (should= 1 @hits)))))
+
+  (it "admits no more than four calls at once and frees slots after a reply"
+    (let [hold (promise) read-count (atom 0) full (promise)
+          {:keys [origin service]} (https/start! #(https/send! % 200 {} "ok"))
+          options (assoc @options :policy {["call" "orchard"] (assoc POLICY :pin origin)}
+                         :call-transport {:ssl (https/trust)}
+                         :vault (fn [_ _] (when (= 4 (swap! read-count inc)) (deliver full true))
+                                  (deref hold 4000 nil) {:key "sample-credential"}))]
+      (with-open [_ service broker (sut/open! options)]
+        (invoke! broker {})
+        (approve! broker @phone "req-1")
+        (let [running (vec (repeatedly 4 #(future (invoke! broker {}))))]
+          (try
+            (should= true (deref full 3000 false))
+            (should= {:error "calls busy"} (invoke! broker {}))
+            (finally (deliver hold true)))
+          (should= [200 200 200 200] (mapv #(:code (deref % 4000 nil)) running))
+          (should= 200 (:code (invoke! broker {})))))))
+
+  (it "stops when the vault value is revoked and never exposes a failing reader's diagnostic"
+    (let [value (atom {:key "sample-credential"})
+          hits (atom 0)
+          errors (java.io.ByteArrayOutputStream.)
+          err System/err
+          {:keys [origin service]} (https/start! #(do (swap! hits inc) (https/send! % 200 {} "ok")))
+          opts (assoc @options :policy {["call" "orchard"] (assoc POLICY :pin origin)}
+                      :call-transport {:ssl (https/trust)}
+                      :vault (fn [_ _] (or @value (throw (ex-info "sample-credential" {:secret "sample-credential"})))))]
+      (with-open [_ service broker (sut/open! opts) stream (java.io.PrintStream. errors)]
+        (invoke! broker {})
+        (approve! broker @phone "req-1")
+        (should= 200 (:code (invoke! broker {})))
+        (reset! value nil)
+        (try
+          (System/setErr stream)
+          (should= {:error "call key unavailable"} (invoke! broker {}))
+          (finally (System/setErr err)))
+        (should= 1 @hits)
+        (should-contain "onepassword/read-failed" (str errors))
+        (should-not-contain "sample-credential" (str errors))
+        (should-not-contain "sample-credential" (pr-str (store/audit-events (:conn broker)))))))
   )

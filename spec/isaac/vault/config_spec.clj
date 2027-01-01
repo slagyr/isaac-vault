@@ -1,6 +1,8 @@
 (ns isaac.vault.config-spec
   (:require [isaac.vault.browser :as browser]
             [isaac.vault.config :as sut]
+            [isaac.vault.integrity :as integrity]
+            [isaac.vault.onepassword :as onepassword]
             [speclj.core :refer :all])
   (:import (java.nio.file Files)
            (java.nio.file.attribute PosixFilePermissions)))
@@ -30,4 +32,20 @@
                       (browser/executor {:node-path "/usr/bin/true" :script-path "/usr/bin/true" :private-root (str dir)
                                          :sites {"orchard" {:path "/login" :success "#done"}}}))
         (finally (Files/delete dir)))))
+
+  (it "rejects a call alias without a key before invoking the adapter"
+    (let [policy {["call" "orchard"] {:tier :standing :pin "https://orchard.example" :header "x-api-key" :ref "fixture"}}]
+      (with-redefs [sut/read-config! (constantly {:policy policy :onepassword {:references {"fixture" {:password "op://safe/item/password"}}}})
+                    onepassword/sdk-resolver (fn [& _] (throw (AssertionError. "adapter was invoked")))]
+        (should-throw clojure.lang.ExceptionInfo "invalid broker configuration" (sut/load! "not-read")))))
+
+  (it "loads a call-only config, but does not accept internal transport options from config files"
+    (let [policy {["call" "orchard"] {:tier :standing :pin "https://orchard.example" :header "x-api-key" :ref "fixture"}}]
+      (with-redefs [sut/read-config! (constantly {:policy policy :onepassword {:references {"fixture" {:key "op://safe/item/key"}}}
+                                                :call-transport {:pin "https://elsewhere.example"}})
+                    sut/read-private! (constantly (integrity/encode (byte-array 32)))
+                    onepassword/sdk-resolver (constantly (fn [_ _] {:key {:value "dummy-credential"}}))]
+        (let [cfg (sut/load! "not-read")]
+          (should-not (contains? cfg :call-transport))
+          (should= {:key "dummy-credential"} ((:vault cfg) "fixture" [:key]))))))
   )

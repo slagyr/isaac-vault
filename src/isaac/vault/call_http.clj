@@ -28,17 +28,24 @@
 (def UNKNOWN_OUTCOME {:error "call may have gone through"})
 
 (defn- json-escape [text]
-  (subs (json/write-json text) 1 (dec (count (json/write-json text)))))
+  (let [json (json/write-json text)] (subs json 1 (dec (count json)))))
 
 (defn- url-escape [text]
-  (-> (URLEncoder/encode text StandardCharsets/UTF_8) (str/replace "+" "%20") (str/replace "%7E" "~")))
+  (-> (URLEncoder/encode text StandardCharsets/UTF_8)
+      (str/replace "+" "%20") (str/replace "%7E" "~") (str/replace "*" "%2A")))
+
+(defn- uri-component [text]
+  (str/replace (url-escape text) #"%2[7-9A]|%21"
+               {"%21" "!" "%27" "'" "%28" "(" "%29" ")" "%2A" "*"}))
 
 (defn- variants [text]
   (let [bytes (integrity/utf8 text)
         url (url-escape text)
         html (str/escape text {\& "&amp;" \< "&lt;" \> "&gt;" \" "&quot;" \' "&#39;"})
         json (json-escape text)]
-    [text url (url-escape url) (URLEncoder/encode text StandardCharsets/UTF_8)
+    [text url (url-escape url) (uri-component text) (uri-component (uri-component text))
+     (str/replace url #"%2[7-9]" {"%27" "'" "%28" "(" "%29" ")"})
+     (URLEncoder/encode text StandardCharsets/UTF_8)
      (apply str (map #(format "%%%02x" (bit-and % 255)) bytes))
      html (str/replace html "&#39;" "&apos;")
      (apply str (map #(format "&#%d;" (int %)) text))
@@ -131,7 +138,7 @@
           timer (Executors/newSingleThreadScheduledExecutor (.factory (Thread/ofVirtual)))]
       (try
         (.schedule timer ^Runnable #(.cancel request) (long timeout-ms) TimeUnit/MILLISECONDS)
-        (.setHeader request "Accept" (identity "*/*"))
+        (.setHeader request "Accept" "*/*")
         (when body (.setEntity request (ByteArrayEntity. (integrity/utf8 body) ContentType/APPLICATION_JSON)))
         (let [client (client ssl target header (str prefix key) authorize! state (Timeout/ofMilliseconds timeout-ms))]
           (try

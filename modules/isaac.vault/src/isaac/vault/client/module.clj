@@ -92,7 +92,10 @@
           reply (select-keys (socket-call! socket-path message) fields)
           link (when (#{"request" "call"} op) (approval-link reply))]
       (json/generate-string (cond-> reply link (assoc "approve" link))))
-    (catch Exception _ "Vault broker unavailable")))
+    (catch Exception _
+      (if (= "call" (:op message))
+        (json/generate-string {:error "Vault reply unavailable; call may have gone through"})
+        "Vault broker unavailable"))))
 
 (def HOST_ARGS ["session_key" "caller_crew" "turn_cwd" "request_id" "progress!" "crew" "state_dir"])
 
@@ -171,6 +174,7 @@
   {:description (str "Make an HTTPS API call to a configured site. Use an uppercase method and a path starting with /. "
                      "The vault adds the credential. If pending, pass the approve link to your person and call again "
                      "after approval. If told the call may have gone through, check before calling again.")
+   :timeout-ms 35000
    :parameters {:type "object" :required CALL_REQUIRED :additionalProperties false
                 :properties {"site" {:type "string"} "method" {:type "string"} "path" {:type "string"}
                              "body" {:anyOf [{:type "string"} {:type "object"} {:type "array"} {:type "null"}]

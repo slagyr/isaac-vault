@@ -46,4 +46,11 @@
       (should= pending (json/parse-string ((:handler (sut/call-tool {})) ARGS)))
       (should= pending (json/parse-string ((:handler (sut/request-tool {})) {:action "call" :site "orchard" :max ""})))
       (should= [MESSAGE {:op "request" :action "call" :params {:site "orchard"}}] @@calls)))
+
+  (it "treats a lost socket response as uncertain and does not resubmit"
+    (let [counted (atom 0)]
+      (with-redefs [sut/socket-call! (fn [& _] (swap! counted inc) (throw (ex-info "never echo this" {})))]
+        (should= {"error" "Vault reply unavailable; call may have gone through"}
+                 (json/parse-string ((:handler (sut/call-tool {})) ARGS)))
+        (should= 1 @counted))))
   )

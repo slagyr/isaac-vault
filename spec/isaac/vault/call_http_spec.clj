@@ -57,6 +57,41 @@
         (should= {:error "call may have gone through"} (invoke! origin (https/trust) {}))
         (should= 1 @hits))))
 
+  (it "does not retry an idempotent request or a service-unavailable response"
+    (let [hits (atom 0)
+          {:keys [origin service]} (https/start! (fn [ex]
+                                                   (swap! hits inc)
+                                                   (https/send! ex 503 {"Retry-After" "0"} "unavailable")))]
+      (with-open [_ service]
+        (should= {:code 503 :body "unavailable" :content-type nil}
+                 (sut/send! {:ssl (https/trust) :pin origin :header "x-api-key"}
+                            (call/prepare {:method "GET" :path "/"}) SAMPLE (constantly true) (atom {})))
+        (should= 1 @hits))))
+
+  (it "bounds the exchange even when a server receives the call but does not send headers"
+    (let [received (promise) release (promise)
+          {:keys [origin service]} (https/start! (fn [ex]
+                                                   (slurp (.getRequestBody ex))
+                                                   (deliver received true)
+                                                   @release))]
+      (with-open [_ service]
+        (let [finished (future (invoke! origin (https/trust) {:timeout-ms 700}))]
+          (try
+            (should= true (deref received 2000 false))
+            (should= {:error "call may have gone through"} (deref finished 2500 :exceeded-deadline))
+            (finally (deliver release true)))))))
+
+  (it "blanks a status code matching a credential and detects more encoded representations"
+    (let [{:keys [origin service]} (https/start! #(https/send! % 200 {"Content-Type" "text/x-200"} "key=200"))]
+      (with-open [_ service]
+        (should= {:code nil :content-type "text/x-   " :body "key=   "}
+                 (sut/send! {:ssl (https/trust) :pin origin :header "x-api-key"}
+                            (call/prepare {:method "GET" :path "/"}) "200" (constantly true) (atom {})))))
+    (let [r (sut/redactor "a*'()~")]
+      (doseq [variant ["a%2A'()~" "a%2A%27%28%29~" "&#97;&#42;&#39;&#40;&#41;&#126;"
+                       "\\u0061\\u002a\\u0027\\u0028\\u0029\\u007e"]]
+        (should= (apply str (repeat (count variant) \space)) (sut/scrub r variant)))))
+
   (it "returns the status without returning non-UTF-8 bytes"
     (let [{:keys [origin service]} (https/start! #(https/send! % 206 {} (byte-array [(unchecked-byte 255)])))]
       (with-open [_ service]

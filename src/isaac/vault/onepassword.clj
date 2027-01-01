@@ -71,7 +71,7 @@
   (let [references (update-vals references #(cond-> % (:one-time-code %) (update :one-time-code code-reference)))
         attempt! (fn [ref requested budget]
                    (let [configured (get references ref)]
-                     (resolve-fields! resolve! configured (or requested (keys configured) [:unknown]) budget)))]
+                     (resolve-fields! resolve! configured (or requested (seq (remove #{:key} (keys configured))) [:unknown]) budget)))]
     (with-meta
       (fn read-secret!
         ([ref] (when (contains? references ref) (read-secret! ref nil)))
@@ -131,7 +131,7 @@
 (defn- custom-attempt! [vault ref requested]
   (try
     (let [values (if requested (vault ref requested) (vault ref))
-          fields (or requested (seq (filter FIELDS (keys values))) [:unknown])]
+          fields (or requested (seq (filter (disj FIELDS :key) (keys values))) [:unknown])]
       (into {} (map (fn [field] [field (checked-value field (get values field))])) fields))
     (catch InterruptedException e (throw e))
     (catch Exception e (exception-results (or requested [:unknown]) e))))

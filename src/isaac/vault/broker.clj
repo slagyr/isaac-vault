@@ -6,6 +6,7 @@
             [isaac.vault.execution :as execution]
             [isaac.vault.grants :as grants]
             [isaac.vault.integrity :as integrity]
+            [isaac.vault.json :as json]
             [isaac.vault.onepassword :as onepassword]
             [isaac.vault.request :as request]
             [isaac.vault.session :as session]
@@ -257,7 +258,7 @@
     (transaction! broker #(store/audit! % {:event :call/answered :site (call-http/scrub redact site)
                                            :method (call-http/scrub redact method) :path (call-http/scrub redact path)
                                            :code code}))
-    (catch Exception _ (.println System/err "{\"event\":\"call/audit-failed\"}"))))
+    (catch Exception _ (.println System/err (json/write-json {:event "call/audit-failed"})))))
 
 (defn- send-call! [{:keys [vault call-transport] :as broker} {:keys [policy params] :as intent} call grant]
   (let [deadline (+ (System/nanoTime) (* 1000000 onepassword/TIMEOUT_MS))
@@ -265,10 +266,10 @@
                                           {:id (:id grant) :clock (:clock broker)
                                            :remaining #(quot (- deadline (System/nanoTime)) 1000000)}))
                  (catch Exception _ nil))]
-    (if-not (and key (re-matches #"[!-~]+(?:[ ]+[!-~]+)*" key))
+    (if-not (and key (re-matches #"[!-~](?:[ -~]*[!-~])?" key))
       {:error "call key unavailable"}
       (let [state (atom {})
-            reply (call-http/send! (merge policy call-transport) call key #(claim-call! broker intent grant) state)]
+            reply (call-http/send! (merge policy (select-keys call-transport [:ssl :timeout-ms])) call key #(claim-call! broker intent grant) state)]
         (when (:sent? @state)
           (audit-call! broker (:site params) call (call-http/redactor key) (:code reply)))
         reply))))
