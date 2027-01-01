@@ -76,7 +76,12 @@
       (catch Exception e (.close conn) (throw e)))))
 
 (defn- current-verifier [{:keys [conn verifier enrollment]}]
-  (if enrollment (approval/verifier (:origin verifier) (store/active-keys conn)) verifier))
+  (if enrollment
+    (approval/verifier (:origin verifier) (store/active-keys conn))
+    (let [revoked (store/revoked-key-ids conn)]
+      (if (seq revoked)
+        (update verifier :entries (fn [entries] (into {} (remove #(revoked (:id (val %)))) entries)))
+        verifier))))
 
 (defn- transaction! [{:keys [conn witness!]} f] (store/transaction! conn witness! f))
 
@@ -96,7 +101,7 @@
         (locking conn
           (let [verifier (current-verifier broker)]
             [(grants/live-until conn mac-key verifier selectors now)
-             (reduce max 0 (for [[_ {:keys [alias authorization]}] @browser-uses
+             (reduce max 0 (for [[_ {:keys [alias authorization]}] (concat @browser-uses @stream-uses)
                                  :when (and (= ref alias) (grants/usable? conn mac-key verifier authorization now))]
                              (:expires-at authorization)))]))]
     (cache/approved-until! secret-cache ref (max grant-expiry terminal-expiry use-expiry))))
@@ -526,5 +531,14 @@
 (defn revoke-grant! [{:keys [mac-key] :as broker} id]
   (revoke! broker #(transaction! broker (fn [tx] (grants/revoke! tx mac-key id)))))
 
-(defn revoke-key! [{:keys [conn witness!] :as broker} id]
-  (revoke! broker #(enrollment/revoke! conn witness! id)))
+(defn revoke-key! [{:keys [conn witness! enrollment verifier] :as broker} id]
+  (revoke! broker
+           #(if enrollment
+              (enrollment/revoke! conn witness! id)
+              (let [matches (filter (fn [{:keys [label] credential-id :id}] (or (= label id) (= credential-id id)))
+                                    (vals (:entries verifier)))]
+                (when (= 1 (count matches))
+                  (transaction! broker (fn [tx]
+                                         (when (store/revoke-configured-key! tx (first matches))
+                                           (store/audit! tx {:event :key/revoked})
+                                           true))))))))

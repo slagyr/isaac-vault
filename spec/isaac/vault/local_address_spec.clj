@@ -9,12 +9,12 @@
             [isaac.vault.local-wire :as wire]
             [isaac.vault.store :as store]
             [speclj.core :refer :all])
-  (:import (java.io Closeable)
-           (java.io BufferedInputStream)
+  (:import (java.io BufferedInputStream Closeable EOFException IOException)
            (java.net Socket)
            (java.time Instant)
            (java.nio.charset StandardCharsets)
-           (java.util HexFormat)))
+           (java.util HexFormat)
+           (java.util.concurrent CountDownLatch TimeUnit)))
 
 (def PASS "fixture-pass")
 (def KEY "orchard-secret")
@@ -215,4 +215,114 @@
       (should= {:event :call/streamed :time "2027-01-01T12:00:00Z" :pass "runner" :site "fruit" :method "POST"
                 :path "/fruit" :code 200 :bytes 5} audit)
       (should= (:seq (store/audit-head (:conn @service))) (:seq (last @@witnessed)))))
+  (it "opens a new connection when the server retires a warm one"
+    (approve! @service @credential)
+    (should-contain "200" (request! @listener "/fruit/fruit" (authorized-headers)))
+    (reset! @response [200 {"Connection" "close"} "ok"])
+    (should-contain "200" (request! @listener "/fruit/fruit" (authorized-headers)))
+    (reset! @response [200 {} "ok"])
+    (should-contain "200" (request! @listener "/fruit/fruit" (authorized-headers)))
+    (should= (:port (first @@recorded)) (:port (second @@recorded)))
+    (should-not= (:port (second @@recorded)) (:port (last @@recorded)))
+    (should= 3 (count @@recorded)))
+
+  (it "latest approval is checked after key resolution and before sending"
+    (let [service-ref (atom nil)
+          options (assoc @options :vault (fn [_ _] (broker/revoke-grant! @service-ref "req-1") {:key KEY}))]
+      (with-open [service (broker/open! options) local (sut/start! service {:port 0 :passes PASSES})]
+        (reset! service-ref service)
+        (approve! service @credential)
+        (let [reply (request! local "/fruit/fruit" (authorized-headers))]
+          (should (or (.contains reply "403") (.contains reply "502"))))
+        (should= [] @@recorded))))
+
+  (it "cuts silent in-progress streams on lease expiry, without a successful final chunk"
+    (let [release (promise) reached (promise)
+          options (update-in @options [:policy ["call" "fruit"]] assoc :tier :lease :lease-seconds 2)]
+      (reset! @response #(hold-response! % reached release))
+      (try
+        (with-open [service (broker/open! options) local (sut/start! service {:port 0 :passes PASSES})
+                    peer (connect local)]
+          (approve! service @credential)
+          (send! peer (str "POST /fruit/fruit HTTP/1.1\r\nHost: localhost:" (:port local) "\r\n"
+                           (authorized-headers) "\r\n"))
+          (let [in (BufferedInputStream. (.getInputStream peer))]
+            (should-contain "200" (response-head! in))
+            (should= "begin!" (piece! in))
+            (swap! @clock #(.plusSeconds % 2))
+            (should-throw EOFException (piece! in))))
+        (finally (deliver release true)))))
+
+  (it "cuts an answer at the silence and total deadlines"
+    (doseq [budget [{:local-silence-ms 750} {:local-total-ms 750}]]
+      (let [release (promise) reached (promise)]
+        (reset! @response #(hold-response! % reached release))
+        (try
+          (with-open [service (broker/open! (update @options :call-transport merge budget))
+                      local (sut/start! service {:port 0 :passes PASSES}) peer (connect local)]
+            (approve! service @credential)
+            (send! peer (str "POST /fruit/fruit HTTP/1.1\r\nHost: localhost:" (:port local) "\r\n"
+                             (authorized-headers) "\r\n"))
+            (let [in (BufferedInputStream. (.getInputStream peer))]
+              (should-contain "200" (response-head! in))
+              (should= "begin!" (piece! in))
+              (should-throw EOFException (piece! in))))
+          (finally (deliver release true))))))
+
+  (it "cancels the upstream immediately when the program disconnects or the listener stops"
+    (approve! @service @credential)
+    (doseq [disconnect! [(fn [_ peer] (.close ^Socket peer)) (fn [local _] (.close ^Closeable local))]]
+      (let [release (promise) severed (promise)]
+        (reset! @response
+                (fn [exchange]
+                  (.sendResponseHeaders exchange 200 0)
+                  (let [out (.getResponseBody exchange) buffer (byte-array 16384)]
+                    (.write out (integrity/utf8 "begin!"))
+                    (.flush out)
+                    (when (deref release 3000 nil)
+                      (try (dotimes [_ 1024] (.write out buffer) (.flush out))
+                           (catch IOException _ (deliver severed true)))))))
+        (with-open [local (sut/start! @service {:port 0 :passes PASSES}) peer (connect local)]
+          (send! peer (str "POST /fruit/fruit HTTP/1.1\r\nHost: localhost:" (:port local) "\r\n"
+                           (authorized-headers) "\r\n"))
+          (let [in (BufferedInputStream. (.getInputStream peer))]
+            (should-contain "200" (response-head! in))
+            (should= "begin!" (piece! in))
+            (disconnect! local peer)
+            (deliver release true)
+            (should= true (deref severed 2500 nil)))))))
+
+  (it "admits 32 streams, refuses the 33rd, and leaves agent calls available"
+    (let [reached (CountDownLatch. 32) release (promise)
+          options (assoc-in @options [:policy ["call" "fruit"] :calls-per-minute] 100)]
+      (reset! @response (fn [exchange]
+                          (if (= "/fruit?agent" (str (.getRequestURI exchange)))
+                            (https/send! exchange 200 {} "ok")
+                            (do (.countDown reached) (deref release 12000 nil)
+                                (https/send! exchange 200 {} "ok")))))
+      (with-open [service (broker/open! options) local (sut/start! service {:port 0 :passes PASSES})]
+        (approve! service @credential)
+        (let [peers (vec (repeatedly 32 #(connect local)))]
+          (try
+            (doseq [peer peers]
+              (send! peer (str "POST /fruit/fruit HTTP/1.1\r\nHost: localhost:" (:port local) "\r\n"
+                               (authorized-headers) "\r\n")))
+            (should (.await reached 6 TimeUnit/SECONDS))
+            (should-contain "503" (request! local "/fruit/fruit" (authorized-headers)))
+            (should= 200 (:code (broker/call! service "fruit" {:method "POST" :path "/fruit?agent"})))
+            (finally (deliver release true) (run! #(.close ^Socket %) peers)))))))
+  (it "cuts a stream on signing-key revocation with preregistered credentials"
+    (let [reached (promise) release (promise)]
+      (reset! @response #(hold-response! % reached release))
+      (try
+        (approve! @service @credential)
+        (with-open [peer (connect @listener)]
+          (send! peer (str "POST /fruit/fruit HTTP/1.1\r\nHost: localhost:" (:port @listener) "\r\n"
+                           (authorized-headers) "\r\n"))
+          (let [in (BufferedInputStream. (.getInputStream peer))]
+            (should-contain "200" (response-head! in))
+            (should= "begin!" (piece! in))
+            (should (broker/revoke-key! @service (get-in @credential [:registration :id])))
+            (should-throw EOFException (piece! in))))
+        (finally (deliver release true)))))
   )
