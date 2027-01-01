@@ -32,16 +32,19 @@
   (close [_]
     (locking lock (.close ^Closeable sessions) (.close ^Connection conn))))
 
-(defn valid-policy? [[[action site] {:keys [tier lease-seconds ref pin] :as policy}]]
-  (let [reusable? (#{"login" "call"} action)]
-    (and (contains? request/ACTIONS action) (request/site? site)
-         (string? ref) (not-empty ref) (approval/https-origin? pin)
-         (or (not= "call" action) (call/policy? policy))
-         (case tier
-           :standing (and reusable? (nil? lease-seconds))
-           :per-use (nil? lease-seconds)
-           :lease (and reusable? (int? lease-seconds) (<= 1 lease-seconds MAX_LEASE_SECONDS))
-           false))))
+(defn valid-policy? [[selector policy]]
+  (and (vector? selector) (= 2 (count selector)) (map? policy)
+       (let [[action site] selector
+             {:keys [tier lease-seconds ref pin]} policy
+             reusable? (#{"login" "call"} action)]
+         (and (contains? request/ACTIONS action) (request/site? site)
+              (string? ref) (not-empty ref) (approval/https-origin? pin)
+              (or (not= "call" action) (call/policy? policy))
+              (case tier
+                :standing (and reusable? (nil? lease-seconds))
+                :per-use (nil? lease-seconds)
+                :lease (and reusable? (int? lease-seconds) (<= 1 lease-seconds MAX_LEASE_SECONDS))
+                false)))))
 
 (defn open!
   [{:keys [db-path approval-origin credentials clock policy mac-key vault executor issue-handle! witness! enrollment

@@ -48,4 +48,10 @@
         (let [cfg (sut/load! "not-read")]
           (should-not (contains? cfg :call-transport))
           (should= {:key "dummy-credential"} ((:vault cfg) "fixture" [:key]))))))
+
+  (it "rejects malformed policy entries with a fixed startup message"
+    (doseq [policy [{42 {}} {[] {}} {["call" "orchard" "unexpected"] {}} {["call" "orchard"] "not-a-map"}]]
+      (with-redefs [sut/read-config! (constantly {:policy policy})
+                    onepassword/sdk-resolver (fn [& _] (throw (AssertionError. "adapter was invoked")))]
+        (should-throw clojure.lang.ExceptionInfo "invalid broker configuration" (sut/load! "not-read")))))
   )
