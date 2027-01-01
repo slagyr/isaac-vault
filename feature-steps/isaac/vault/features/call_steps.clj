@@ -11,3 +11,6 @@
 (defgiven "practice API \"{origin:string}\" repeats the key in its answer" call-helpers/echo!)
 (defwhen "the agent calls \"{site:string}\":" call-helpers/call!)
 (defthen "practice API \"{origin:string}\" received {n:int} calls" call-helpers/received)
+
+(defthen #"^1Password was read (\d+) times? for \"([^\"]+)\"$" call-helpers/read-count)
+(defwhen "the key for \"{ref:string}\" was replaced with \"{key:string}\"" call-helpers/replace-key!)

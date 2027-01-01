@@ -92,10 +92,12 @@
         truncated? (assoc :truncated true)))
     {:body ""}))
 
-(defn- response! [redact ^ClassicHttpResponse response state]
-  (let [^Header header (first (.getHeaders response "Content-Type"))
+(defn- response! [redact ^ClassicHttpResponse response state reject-key!]
+  (let [status (.getCode response)
+        _ (when (and (= 401 status) reject-key!) (reject-key!))
+        ^Header header (first (.getHeaders response "Content-Type"))
         value (when header (.getValue header))
-        base {:code (code redact (.getCode response))
+        base {:code (if (= 401 status) status (code redact status))
               :content-type (when (and value (<= (count value) MAX_CONTENT_TYPE) (re-matches #"[ -~]*" value))
                               (scrub redact value))}]
     (swap! state assoc :answer (assoc base :body nil))
@@ -135,7 +137,7 @@
                                    (before-send target header value authorize! state))
         .build)))
 
-(defn send! [{:keys [pin header prefix ssl timeout-ms] :or {timeout-ms DEFAULT_TIMEOUT_MS}}
+(defn send! [{:keys [pin header prefix ssl timeout-ms reject-key!] :or {timeout-ms DEFAULT_TIMEOUT_MS}}
              {:keys [method target body]} key authorize! state]
   (try
     (let [redact (redactor key)
@@ -149,7 +151,7 @@
           (try
             ;; Do not drain an oversized response on close. Closing its connection aborts any unread body.
             (let [response (.executeOpen client (HttpHost/create ^String pin) request nil)]
-              (response! redact response state))
+              (response! redact response state reject-key!))
             (finally (.close client CloseMode/IMMEDIATE))))
         (finally (.shutdownNow timer))))
     (catch Exception _ (failure @state))))

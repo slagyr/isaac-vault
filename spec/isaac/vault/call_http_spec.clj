@@ -113,6 +113,20 @@
             (should= {:code 200 :content-type nil :body nil} (deref result 2200 :exceeded-deadline))
             (finally (deliver finished true)))))))
 
+  (it "invalidates the key on 401, before consuming the response body"
+    (let [noticed (promise)
+          observed (promise)
+          {:keys [origin service]} (https/start! (fn [exchange]
+                                                   (.sendResponseHeaders exchange 401 1)
+                                                   (deliver observed (deref noticed 3000 false))
+                                                   (.write (.getResponseBody exchange) (int 120))))]
+      (with-open [_ service]
+        (should= {:code 401 :content-type nil :body "x"}
+                 (sut/send! {:ssl (https/trust) :pin origin :header "x-api-key"
+                             :reject-key! #(deliver noticed true)}
+                            {:method "GET" :target "/"} "401" (constantly true) (atom {})))
+        (should= true (deref observed 3500 false)))))
+
   (it "blanks a status code matching a credential and detects more encoded representations"
     (let [{:keys [origin service]} (https/start! #(https/send! % 200 {"Content-Type" "text/x-200"} "key=200"))]
       (with-open [_ service]

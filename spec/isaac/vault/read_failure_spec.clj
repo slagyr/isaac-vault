@@ -100,7 +100,7 @@
         (should= 0 @reads)
         (should= {"error" ANSWER} (fill! service "password" 1))
         (dotimes [_ 3] (should= {"ok" true} (fill! service "password" 1)))
-        (should= 4 @reads)
+        (should= 2 @reads)
         (should= 3 (count (filter #(= "fill" (:op %)) @@sent)))
         (should= [(expected-log "password" 1 "refused")] (log-entries (str @stderr))))))
 

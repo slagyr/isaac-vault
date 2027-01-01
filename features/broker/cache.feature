@@ -27,7 +27,6 @@ Feature: Cache — a secret is read from 1Password once an hour
       | site   | tasks |
     And key "stella-phone" approved "req-1"
 
-  @wip
   Scenario: a key used again within the hour is not read again
     When the agent calls "tasks":
       | method | path            | body              |
@@ -37,7 +36,6 @@ Feature: Cache — a secret is read from 1Password once an hour
       | PATCH  | /api/tasks?id=7 | {"status":"done"} |
     Then 1Password was read 1 time for "tasks"
 
-  @wip
   Scenario: an hour after it was read, the key is read again, however often it was used
     When the agent calls "tasks":
       | method | path            | body              |
@@ -52,7 +50,6 @@ Feature: Cache — a secret is read from 1Password once an hour
       | PATCH  | /api/tasks?id=7 | {"status":"done"} |
     Then 1Password was read 2 times for "tasks"
 
-  @wip
   Scenario: a key the site no longer accepts is read again for the next call
     When the agent calls "tasks":
       | method | path            | body              |

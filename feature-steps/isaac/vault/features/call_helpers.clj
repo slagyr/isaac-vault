@@ -5,14 +5,14 @@
 
 (defn- start-api! [label settings]
   (let [requests (atom 0)
-        behavior (atom {})
+        behavior (atom {:key (:key settings)})
         service (https/start!
                   (fn [exchange]
                     (swap! requests inc)
-                    (let [{:keys [redirect echo?]} @behavior
+                    (let [{:keys [key redirect echo?]} @behavior
                           value (.getFirst (.getRequestHeaders exchange) (:header settings))]
                       (cond
-                        (not= (:key settings) value) (https/send! exchange 401 {} "unauthorized")
+                        (not= key value) (https/send! exchange 401 {} "unauthorized")
                         redirect (https/send! exchange 302 {"Location" redirect} "moved")
                         echo? (https/send! exchange 200 {"Content-Type" "text/plain"} value)
                         :else (https/send! exchange 200 {"Content-Type" "application/json"}
@@ -42,6 +42,14 @@
 
 (defn received [label n]
   (g/should= n @(g/get-in [:practice-apis label :requests])))
+
+(defn read-count [n ref]
+  (g/should= (parse-long n) (get @(g/get :reader-counts) ref 0)))
+
+(defn replace-key! [ref key]
+  (let [label (g/get-in [:vault ref :origin])]
+    (swap! (g/get :reader-values) assoc-in [ref :key] key)
+    (swap! (g/get-in [:practice-apis label :behavior]) assoc :key key)))
 
 (defn clean! []
   (doseq [{:keys [service]} (vals (g/get :practice-apis))]

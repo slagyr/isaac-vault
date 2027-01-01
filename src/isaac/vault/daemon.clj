@@ -78,7 +78,7 @@
         {:status (enrollment/issue-backup! (:enrollment broker) code-hash)}
 
         (and (= #{"op" "id"} fields) (= "revoke-key" op) (admin/key-id? id))
-        {:ok (boolean (enrollment/revoke! (:conn broker) (:witness! broker) id))}
+        {:ok (boolean (broker/revoke-key! broker id))}
 
         (and (= #{"op" "passphrase"} fields) (= "set-passphrase" op)
              passphrase-file (terminal/valid-passphrase? passphrase))

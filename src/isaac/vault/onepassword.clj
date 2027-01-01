@@ -69,14 +69,17 @@
                          references))
     (throw (ex-info "invalid vault references" {})))
   (let [references (update-vals references #(cond-> % (:one-time-code %) (update :one-time-code code-reference)))
+        default-fields (fn [ref] (or (seq (remove #{:key} (keys (get references ref)))) [:unknown]))
         attempt! (fn [ref requested budget]
-                   (let [configured (get references ref)]
-                     (resolve-fields! resolve! configured (or requested (seq (remove #{:key} (keys configured))) [:unknown]) budget)))]
+                   (resolve-fields! resolve! (get references ref) (or requested (default-fields ref)) budget))]
     (with-meta
       (fn read-secret!
         ([ref] (when (contains? references ref) (read-secret! ref nil)))
         ([ref requested] (values! (attempt! ref requested TIMEOUT_MS))))
-      {::attempt! attempt!})))
+      {::attempt! attempt! ::default-fields default-fields})))
+
+(defn default-fields [vault ref]
+  (when-let [fields (::default-fields (meta vault))] (fields ref)))
 
 (defn- absolute-path [value]
   (let [p (Path/of ^String value (make-array String 0))]

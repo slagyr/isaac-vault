@@ -29,6 +29,8 @@
            #(.shutdownNow timer))))
   ([now schedule! stop!] (SecretCache. (atom {}) now schedule! stop!)))
 
+(defn aliases [^SecretCache cache] (keys @(.-state cache)))
+
 (defn -remembered-count [^SecretCache cache]
   (count (for [{:keys [fields]} (vals @(.-state cache)) entry (vals fields) :when (contains? entry :value)] entry)))
 
