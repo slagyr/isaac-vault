@@ -86,8 +86,11 @@
 
 (defn- tool-call [socket-path message]
   (try
-    (let [reply (select-keys (socket-call! socket-path message) ["id" "status" "result" "error"])
-          link (when (= "request" (:op message)) (approval-link reply))]
+    (let [op (:op message)
+          fields (cond-> ["id" "status" "result" "error"]
+                   (= "call" op) (into ["code" "content-type" "body" "truncated"]))
+          reply (select-keys (socket-call! socket-path message) fields)
+          link (when (#{"request" "call"} op) (approval-link reply))]
       (json/generate-string (cond-> reply link (assoc "approve" link))))
     (catch Exception _ "Vault broker unavailable")))
 
@@ -127,18 +130,18 @@
   (let [login?   (= "login" action)
         required (cond-> ["action" "site"] (= "checkout" action) (conj "max"))
         missing  (missing-arg args required)
-        args     (cond-> args login? (dissoc "max"))]
+        args     (cond-> args (or login? (and (= "call" action) (empty-arg? max))) (dissoc "max"))]
     (cond
       missing {:error (str "Vault request requires " missing)}
       (and (= (set required) (set (keys args))) (string? site) (re-matches #"[a-z0-9][a-z0-9-]{0,63}" site))
       (case action
-        "login" {:op "request" :action action :params {:site site}}
+        ("login" "call") {:op "request" :action action :params {:site site}}
         "checkout" (when (pos-int? max) {:op "request" :action action :params {:site site :max max}})
         nil))))
 
 (defn request-tool [{:keys [socket-path] :or {socket-path DEFAULT_SOCKET}}]
-  {:description "Request a Vault login or checkout on a configured site. Checkout requires max in whole dollars."
-   :parameters {:type "object" :properties {"action" {:type "string" :enum ["login" "checkout"]}
+  {:description "Request Vault approval to log in, make API calls, or check out on a configured site. Checkout requires max in whole dollars."
+   :parameters {:type "object" :properties {"action" {:type "string" :enum ["login" "call" "checkout"]}
                                             "site" {:type "string"}
                                             "max" {:type "integer" :minimum 1
                                                    :description "Only for checkout; omit for login."}}
@@ -148,6 +151,34 @@
                 (if-let [{:keys [error] :as message} (request-message args)]
                   (or error (tool-call socket-path message))
                   "Invalid Vault request")))})
+
+(def CALL_REQUIRED ["site" "method" "path"])
+(def CALL_FIELDS (conj (set CALL_REQUIRED) "body"))
+
+(defn- call-message [{:strs [site method path body] :as args}]
+  (let [extra (first (remove CALL_FIELDS (keys args)))
+        invalid (some #(when-not (string? (get args %)) %) CALL_REQUIRED)]
+    (cond
+      extra {:error (if (and (string? extra) (re-matches #"[A-Za-z_][A-Za-z_0-9-]{0,63}" extra))
+                      (str "Vault call does not use " extra) "Invalid Vault call argument name")}
+      (missing-arg args CALL_REQUIRED) {:error (str "Vault call requires " (missing-arg args CALL_REQUIRED))}
+      invalid {:error (str "Invalid Vault " invalid)}
+      (not (or (nil? body) (string? body) (map? body) (vector? body))) {:error "Invalid Vault body"}
+      :else (cond-> {:op "call" :site site :method method :path path}
+              (not (empty-arg? body)) (assoc :body body)))))
+
+(defn call-tool [{:keys [socket-path] :or {socket-path DEFAULT_SOCKET}}]
+  {:description (str "Make an HTTPS API call to a configured site. Use an uppercase method and a path starting with /. "
+                     "The vault adds the credential. If pending, pass the approve link to your person and call again "
+                     "after approval. If told the call may have gone through, check before calling again.")
+   :parameters {:type "object" :required CALL_REQUIRED :additionalProperties false
+                :properties {"site" {:type "string"} "method" {:type "string"} "path" {:type "string"}
+                             "body" {:anyOf [{:type "string"} {:type "object"} {:type "array"} {:type "null"}]
+                                     :description "Optional JSON text, object or array. Omit for no body."}}}
+   :handler (with-tool-args
+              (fn [args]
+                (let [{:keys [error] :as message} (call-message args)]
+                  (or error (tool-call socket-path message)))))})
 
 (defn- write-session! [state]
   (let [permissions (PosixFilePermissions/asFileAttribute (PosixFilePermissions/fromString "rw-------"))

@@ -3,6 +3,7 @@
  :factory isaac.foundation.module.protocol/module
  :isaac.agent/approval-sources {:vault {:factory isaac.vault.client.module/approval-source}}
  :isaac.agent/tools {:vault/request {:factory isaac.vault.client.module/request-tool}
+                     :vault/call {:factory isaac.vault.client.module/call-tool}
                      :vault/status {:factory isaac.vault.client.module/status-tool}
                      :vault/session {:factory isaac.vault.client.module/session-tool}}
  :isaac/cli {:vault {:usage "vault approve <id>"
@@ -14,7 +15,9 @@
                    :schema {:approval-origin {:type :string
                                               :description "Exact tailnet HTTPS origin for client approval operations"}}}}
   :tools {:schema {:type :map
-                   :schema {:vault__session {:type :map
+                   :schema {:vault__call {:type :map
+                                          :schema {:socket-path {:type :string :description "Vault agent Unix socket"}}}
+                            :vault__session {:type :map
                                              :schema {:socket-path {:type :string :description "Vault agent Unix socket"}}}
                             :vault__status {:type :map
                                             :schema {:socket-path {:type :string :description "Vault agent Unix socket"}}}
