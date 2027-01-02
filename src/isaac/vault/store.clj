@@ -96,6 +96,7 @@
                    (str "CREATE TABLE IF NOT EXISTS grants (id TEXT PRIMARY KEY, action TEXT NOT NULL, "
                         "site TEXT NOT NULL, state TEXT NOT NULL, body TEXT, tag TEXT)")
                    "CREATE INDEX IF NOT EXISTS grants_by_action ON grants(action,site,state)"
+                   "CREATE TABLE IF NOT EXISTS key_approval_times (id TEXT PRIMARY KEY, approved_at INTEGER NOT NULL)"
                    "CREATE TABLE IF NOT EXISTS grant_uses (id TEXT PRIMARY KEY, day INTEGER NOT NULL, uses INTEGER NOT NULL)"
                    "CREATE TABLE IF NOT EXISTS audit (seq INTEGER PRIMARY KEY, body TEXT NOT NULL, digest TEXT NOT NULL)"
                    (str "CREATE TABLE IF NOT EXISTS terminal_attempts (slot INTEGER PRIMARY KEY CHECK (slot = 1), "
@@ -103,6 +104,8 @@
         (execute! conn [sql]))
       (transaction! conn (fn [tx]
                            (migrate-approvers! tx)
+                           (when-not (some #(= "added_at" (:name %)) (query tx ["PRAGMA table_info(approver)"]))
+                             (execute! tx ["ALTER TABLE approver ADD COLUMN added_at INTEGER"]))
                            (migrate-audit-times! tx)))
       conn
       (catch Exception e (.close conn) (throw e)))))
@@ -195,14 +198,28 @@
 (defn active-keys [conn]
   (locking conn (query conn ["SELECT id, label, handle AS 'user-handle', cose FROM approver WHERE revoked = 0"])))
 
-(defn enroll-key! [conn {:keys [id label user-handle cose]}]
-  ;; Keep revoked credential IDs retired. Among active keys, a revocation selector
-  ;; must never match two rows, even if a label happens to equal a credential ID.
-  (pos? (execute! conn [(str "INSERT OR IGNORE INTO approver (id,label,handle,cose) SELECT ?,?,?,? "
-                             "WHERE (SELECT COUNT(*) FROM approver WHERE revoked = 0) < 2 "
-                             "AND NOT EXISTS (SELECT 1 FROM approver WHERE revoked = 0 "
-                             "AND (label IN (?,?) OR id = ?))")
-                        id label user-handle cose label id label])))
+(defn device-dates [conn]
+  (locking conn
+    (merge-with merge
+                (into {} (map (juxt :id #(select-keys % [:added_at])))
+                      (query conn ["SELECT id, added_at FROM approver WHERE revoked = 0 AND added_at IS NOT NULL"]))
+                (into {} (map (juxt :id #(select-keys % [:approved_at])))
+                      (query conn [(str "SELECT times.id, times.approved_at FROM key_approval_times times "
+                                        "LEFT JOIN approver ON times.id = approver.id WHERE approver.revoked IS NOT 1")])))))
+
+(defn record-key-approval! [tx id now]
+  (execute! tx [(str "INSERT INTO key_approval_times (id,approved_at) VALUES (?,?) "
+                     "ON CONFLICT(id) DO UPDATE SET approved_at=excluded.approved_at") id now]))
+
+(defn enroll-key!
+  ([conn registration] (enroll-key! conn registration 2))
+  ([conn {:keys [id label user-handle cose added-at]} limit]
+   ;; Retire credential IDs, and keep the active label/ID selectors unambiguous.
+   (pos? (execute! conn [(str "INSERT OR IGNORE INTO approver (id,label,handle,cose,added_at) SELECT ?,?,?,?,? "
+                              "WHERE (SELECT COUNT(*) FROM approver WHERE revoked = 0) < ? "
+                              "AND NOT EXISTS (SELECT 1 FROM approver WHERE revoked = 0 "
+                              "AND (label IN (?,?) OR id = ?))")
+                         id label user-handle cose added-at limit label id label]))))
 
 (defn revoke-key! [conn key-id]
   (pos? (execute! conn ["UPDATE approver SET revoked = 1 WHERE revoked = 0 AND (id = ? OR label = ?)" key-id key-id])))

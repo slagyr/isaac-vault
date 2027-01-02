@@ -23,7 +23,7 @@
 
 (defn- successful-code? [code] (and (integer? code) (<= 200 code 399)))
 
-(defn- line [{:keys [event site key action code outcome]}]
+(defn- line [{:keys [event site key action code outcome by]}]
   (case event
     :request/approved (assoc (decision :ok "Approved" action site) :by (text key))
     :request/denied (decision :no "Denied" action site)
@@ -37,8 +37,10 @@
                      ;; Older streams did not record whether a failing call was sent.
                      nil (when (and (text site) (successful-code? code)) (use-line "call" site))
                      nil)
-    :key/registered {:kind :ok :what "Device added" :by (text key)}
-    :key/revoked {:kind :no :what "Device removed" :by (text key)}
+    :key/registered (if by {:kind :ok :what "Device added" :site (text key) :by (text by)}
+                          {:kind :ok :what "Device added" :by (text key)})
+    :key/revoked (if by {:kind :no :what "Device removed" :site (text key) :by (text by)}
+                        {:kind :no :what "Device removed" :by (text key)})
     nil))
 
 (defn- midnight [^LocalDate date ^ZoneId zone]

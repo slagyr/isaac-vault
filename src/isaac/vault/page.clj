@@ -8,14 +8,16 @@
             [isaac.vault.request :as request]
             [isaac.vault.view :as view])
   (:import (java.net URI)
-           (java.time Instant ZoneId)))
+           (java.time Instant ZoneId)
+           (java.time.format DateTimeFormatter)
+           (java.util Locale)))
 
 (def HEADERS {"Cache-Control" "no-store" "X-Content-Type-Options" "nosniff"
               "Content-Security-Policy" "default-src 'self'; frame-ancestors 'none'"
               "Referrer-Policy" "no-referrer"})
 
 (defn approval-route? [path]
-  (or (#{"/" "/activity" "/approved" "/vault.css" "/approval.js"} path) (str/starts-with? path "/approval/")))
+  (or (#{"/" "/activity" "/approved" "/devices" "/vault.css" "/approval.js" "/devices.js"} path) (str/starts-with? path "/approval/")))
 
 (defn- resource [name] (slurp (io/resource (str "isaac/vault/" name)) :encoding "UTF-8"))
 (defn- reply [type body] [200 (assoc HEADERS "Content-Type" (str type "; charset=utf-8")) body])
@@ -63,7 +65,7 @@
         :else :answered))
 
 (defn- page-options [broker]
-  {:vault (get broker :name broker/DEFAULT_NAME) :product? true :tabs (take 3 view/TABS)})
+  {:vault (get broker :name broker/DEFAULT_NAME) :product? true})
 
 (defn- approval-page [broker id]
   (when-let [row (broker/request-row broker id)]
@@ -87,6 +89,17 @@
         activity (activity/recent (:conn broker) now (ZoneId/systemDefault))]
     (html (view/activity-page (merge (page-options broker) activity {:waiting (count (broker/waiting-rows broker))})))))
 
+(def DEVICE_DATE (DateTimeFormatter/ofPattern "MMM d, uuuu" Locale/ENGLISH))
+
+(defn- device-page [broker origin]
+  (let [format-date (fn [ms] (.format DEVICE_DATE (.atZone (Instant/ofEpochMilli ms) (ZoneId/systemDefault))))
+        devices (for [{:keys [label added_at approved_at approvals]} (broker/devices broker)]
+                  {:label label :kind :devices :approvals approvals
+                   :added (when added_at (str "Added " (format-date added_at)))
+                   :used (if approved_at (str "Last approved " (format-date approved_at)) "Not used yet")})]
+    (html (view/devices-page (assoc (page-options broker) :devices devices :enrollment-address (str origin "/enroll")
+                                  :waiting (count (broker/waiting-rows broker)))))))
+
 (defn response [broker origin method path hosts origins]
   (let [allowed? (and (= "GET" method) (= [(.getAuthority (URI. origin))] (vec hosts))
                       (or (empty? origins) (= [origin] (vec origins))))]
@@ -98,6 +111,8 @@
                           (html (view/approved-page (assoc (page-options broker) :waiting (count (broker/waiting-rows broker))
                                                           :approvals (mapv #(approved-data now %) (broker/approved broker))))))
             "/activity" (activity-page broker)
+            "/devices" (device-page broker origin)
+            "/devices.js" (reply "text/javascript" (resource "devices.js"))
             "/vault.css" (reply "text/css" (resource "vault.css"))
             "/approval.js" (reply "text/javascript" (resource "approval.js"))
             (let [[_ id state] (re-matches #"/approval/(req-[1-9][0-9]{0,18})(/state)?" path)]
@@ -113,7 +128,13 @@
     [:h1 "Register a passkey"]
     [:form {:id "enroll" :class "tag request" :method "post" :autocomplete "off"}
      [:div {:class "facts"}
-      [:label "Key label " [:input {:id "label" :required true :maxlength 64 :pattern "[A-Za-z0-9_\\-]+"}]]
-      [:label "Code from the root terminal " [:input {:id "code" :type "password" :required true :maxlength 128}]]]
-     [:button {:type "submit" :class "approve"} "Register passkey"]]
+      [:label "Registration code "
+       [:input {:id "code" :type "text" :required true :maxlength 128
+                :autocorrect "off" :autocapitalize "none" :spellcheck "false"}]]
+      [:div {:id "name-field" :hidden true}
+       [:label "Device name "
+        [:input {:id "label" :disabled true :maxlength 64 :pattern "[A-Za-z0-9_\\-]+"
+                 :aria-describedby "name-hint"}]]
+       [:p {:id "name-hint"} "The code from the terminal doesn’t include a device name."]]]
+     [:button {:type "submit" :class "approve"} "Continue"]]
     [:p {:id "status" :role "status"}]))

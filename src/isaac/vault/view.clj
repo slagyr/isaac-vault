@@ -186,14 +186,43 @@
                 [:span {:class "by"} (str/join " · " (remove nil? [detail by (when times (str times " times"))]))])]
              [:time time]])]]))))
 
-(defn devices-page [{:keys [vault devices waiting]}]
-  (document {:vault vault :tab :devices :title "Devices" :waiting waiting}
+(defn devices-page [{:keys [devices product? enrollment-address] :as page}]
+  (document (assoc page :tab :devices :title "Devices" :script (when product? "/devices.js"))
     [:h1 "Devices"]
+    (when (empty? devices) (empty-state :devices "No devices are registered"))
     [:ul {:class "tags"}
-     (for [{:keys [label kind added used this?]} devices]
-       [:li {:class "tag device"}
-        [:div {:class "tag-head"} [:span {:class "kind"} (icon kind)]
-         [:div [:p {:class "site"} label] [:p {:class "detail"} (if this? "This device" added)] [:p {:class "detail"} used]]]
-        (when (< 1 (count devices))
-          [:button {:type "button" :class "deny small" :aria-label (str "Remove " label)} "Remove"])])]
-    [:a {:class "button add" :href "/enroll"} "Add a device"]))
+     (for [{:keys [label kind added used this? approvals]} devices]
+       [:li {:class "tag device" :data-device (when product? label)}
+        [:div {:class "row"}
+         [:div {:class "tag-head"} [:span {:class "kind"} (icon kind)]
+          [:div [:p {:class "site"} label]
+           (when-let [detail (if this? "This device" added)] [:p {:class "detail"} detail])
+           (when used [:p {:class "detail"} used])]]
+         (when (< 1 (count devices))
+           [:button {:type "button" :class "deny small" :data-remove (when product? true)
+                     :aria-label (str "Remove " label) :aria-expanded (when product? "false")
+                     :aria-controls (when product? (str "remove-" label))} "Remove"])]
+        (when (and product? (< 1 (count devices)))
+          [:div {:id (str "remove-" label) :class "device-confirm" :data-removal true :hidden true
+                 :role "group" :aria-label (str "Confirm removal of " label)}
+           [:p {:data-warning true :aria-live "polite"}
+            (str "Removing this device ends " approvals (if (= 1 approvals) " approval" " approvals") ".")]
+           [:div {:class "confirm"}
+            [:button {:type "button" :class "end" :data-confirm-remove true} "Confirm with passkey"]
+            [:button {:type "button" :class "deny" :data-keep-device true} "Keep"]]])])]
+    (when product? [:p {:id "status" :class "notice" :role "status"}])
+    (cond
+      (not product?) [:a {:class "button add" :href "/enroll"} "Add a device"]
+      (<= 1 (count devices) 9)
+      [:section
+       [:h2 "Add a device"]
+       [:form {:id "add-device" :class "tag request" :method "post" :autocomplete "off"}
+        [:div {:class "facts"}
+         [:label "Device name " [:input {:id "device-name" :type "text" :required true :maxlength 64
+                                         :pattern "[A-Za-z0-9_\\-]+"}]]]
+        [:button {:type "submit" :class "approve"} "Confirm with passkey"]]
+       [:div {:id "device-code" :class "tag transfer" :hidden true}
+        [:p "On the new device, open " [:strong enrollment-address]
+         " and enter this one-time code within five minutes:"]
+        [:p [:code {:id "registration-code"}]]]]
+      (<= 10 (count devices)) [:p {:class "notice"} "Ten devices are registered. Remove one before adding another."])))

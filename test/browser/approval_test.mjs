@@ -145,22 +145,29 @@ for (const engine of [chromium, webkit]) {
   });
 }
 
+async function virtualPasskey(context, page) {
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('WebAuthn.enable');
+  await cdp.send('WebAuthn.addVirtualAuthenticator', {options: {protocol: 'ctap2', transport: 'internal',
+    hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true}});
+}
+
 test('Chromium enrolls a virtual passkey, approves with it, and denies a separate request', async () => {
   await withBrowser(chromium, async (context, page) => {
-    const cdp = await context.newCDPSession(page);
-    await cdp.send('WebAuthn.enable');
-    await cdp.send('WebAuthn.addVirtualAuthenticator', {options: {protocol: 'ctap2', transport: 'internal',
-      hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true}});
+    await virtualPasskey(context, page);
 
     await page.goto(`${origin}/enroll`);
-    await page.locator('#label').fill('chromium-fixture');
-    await page.locator('#code').fill(CODE);
-    await page.locator('button[type=submit]').click();
+    assert.equal(await page.getByLabel('Device name').isVisible(), false);
+    await page.getByLabel('Registration code').fill(CODE);
+    await postFromPage(page, '#enroll button', '/register/options', 200);
+    const name = page.getByLabel('Device name');
+    await name.fill('chromium-fixture');
+    await postFromPage(page, '#enroll button', '/register', 200);
     await statusIs(page, 'Passkey registered.');
 
     await page.goto(origin);
     assert.equal(await page.title(), 'Waiting · Marigold vault');
-    assert.deepEqual(await page.getByRole('navigation').getByRole('link').allTextContents(), ['5Waiting', 'Approved', 'Activity']);
+    assert.deepEqual(await page.getByRole('navigation').getByRole('link').allTextContents(), ['5Waiting', 'Approved', 'Activity', 'Devices']);
     await capture(page, 'chromium', 'waiting');
     await page.clock.install();
     await page.getByRole('link', {name: /garden-log/}).click();
@@ -186,11 +193,65 @@ test('Chromium enrolls a virtual passkey, approves with it, and denies a separat
     assert.equal(page.url(), `${origin}/approval/${ids[1]}`);
     await postFromPage(page, '#deny', `/deny/${ids[1]}`, 200);
     await statusIs(page, 'Request denied.');
+    await exerciseDevices(context, page);
     const {requests} = await snapshot();
     assert.equal(requests[0].status, 'approved');
     assert.equal(requests[1].status, 'denied');
   });
 });
+
+async function exerciseDevices(context, page) {
+  await page.setViewportSize({width: 320, height: 760});
+  await page.getByRole('link', {name: 'Devices', exact: true}).click();
+  assert.equal(await page.title(), 'Devices · Marigold vault');
+  await page.getByText(/^Last approved /).waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  await page.getByLabel('Device name').fill('spare-tablet');
+  await postFromPage(page, '#add-device button', '/devices/confirm', 200);
+  await statusIs(page, 'Registration code ready.');
+  const code = await page.locator('#registration-code').textContent();
+  assert.match(code, /^(?:[0-9A-HJKMNP-TV-Z]{4}-){3}[0-9A-HJKMNP-TV-Z]{4}$/);
+  assert.ok(!page.url().includes(code), 'The code must stay off the URL');
+
+  const other = await context.browser().newContext({ignoreHTTPSErrors: true, viewport: {width: 320, height: 760}});
+  other.setDefaultTimeout(ACTION_TIMEOUT);
+  try {
+    const tablet = await other.newPage();
+    await virtualPasskey(other, tablet);
+    const address = page.locator('#device-code').getByText(`${origin}/enroll`, {exact: true});
+    assert.equal(await address.isVisible(), true);
+    assert.equal(await page.locator('#device-code').getByRole('link').count(), 0);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+    await tablet.goto(await address.textContent());
+    const input = tablet.getByLabel('Registration code');
+    assert.equal(await tablet.locator('#enroll input').first().getAttribute('id'), 'code');
+    assert.equal(await input.getAttribute('type'), 'text');
+    assert.equal(await input.getAttribute('autocorrect'), 'off');
+    assert.equal(await input.getAttribute('autocapitalize'), 'none');
+    assert.equal(await tablet.getByLabel('Device name').isVisible(), false);
+    assert.equal(await tablet.evaluate(() => document.documentElement.scrollWidth), 320);
+    await input.fill(code.toLowerCase().replaceAll('-', ''));
+    await postFromPage(tablet, '#enroll button', '/register', 200);
+    await statusIs(tablet, 'Passkey registered.');
+    await tablet.getByRole('link', {name: 'Devices', exact: true}).click();
+    const remove = tablet.getByRole('button', {name: 'Remove spare-tablet'});
+    await postFromPage(tablet, () => remove.click(), '/devices/options', 200);
+    const group = tablet.getByRole('group', {name: 'Confirm removal of spare-tablet'});
+    await group.getByText('Removing this device ends 0 approvals.').waitFor();
+    await group.getByRole('button', {name: 'Keep'}).press('Escape');
+    assert.equal(await remove.evaluate(node => document.activeElement === node), true);
+    await postFromPage(tablet, () => remove.click(), '/devices/options', 200);
+    await postFromPage(tablet, () => group.getByRole('button', {name: 'Confirm with passkey'}).click(),
+      '/devices/confirm', 200);
+    await tablet.getByText('spare-tablet', {exact: true}).waitFor({state: 'detached'});
+    assert.equal(await tablet.evaluate(() => document.documentElement.scrollWidth), 320);
+    const {audit} = await snapshot();
+    assert.ok(audit.some(row => row.event === ':key/registered' && row.key === 'spare-tablet' && row.by === 'chromium-fixture'));
+    assert.ok(audit.some(row => row.event === ':key/revoked' && row.key === 'spare-tablet' && row.by === 'spare-tablet'));
+  } finally {
+    await other.close();
+  }
+}
 
 test('WebKit submits Deny from the real approval page', async () => {
   await withBrowser(webkit, async (context, page) => {
@@ -276,7 +337,7 @@ test('WebKit shows the live approval and ends it after keyboard confirmation', a
     await page.reload();
     await page.getByText('No agent can use anything', {exact: true}).waitFor();
     const tabs = page.getByRole('navigation', {name: 'Vault'});
-    assert.equal(await tabs.getByRole('link', {name: 'Devices'}).count(), 0);
+    assert.equal(await tabs.getByRole('link', {name: 'Devices'}).count(), 1);
     await tabs.getByRole('link', {name: 'Activity', exact: true}).click({timeout: ACTION_TIMEOUT});
     assert.equal(new URL(page.url()).pathname, '/activity');
     assert.equal(await tabs.getByRole('link', {name: 'Activity', exact: true}).getAttribute('aria-current'), 'page');

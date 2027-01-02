@@ -1,5 +1,6 @@
 (ns isaac.vault.enrollment
-  (:require [isaac.vault.approval :as approval]
+  (:require [clojure.string :as str]
+            [isaac.vault.approval :as approval]
             [isaac.vault.integrity :as integrity]
             [isaac.vault.json :as json]
             [isaac.vault.store :as store])
@@ -9,11 +10,16 @@
                                      PublicKeyCredential PublicKeyCredentialCreationOptions ResidentKeyRequirement
                                      RelyingPartyIdentity UserIdentity UserVerificationRequirement)
            (java.net URI)
-           (java.security MessageDigest)
+           (java.security MessageDigest SecureRandom)
            (java.time Instant)
-           (java.util Optional Set)))
+           (java.util Locale Optional Set)))
 
 (def LIFETIME_MS 300000)
+(def PAGE_LIMIT 10)
+(def ROOT_LIMIT 2)
+(def PAGE_STRIKES 5)
+(def CROCKFORD "0123456789ABCDEFGHJKMNPQRSTVWXYZ")
+(def PAGE_CODE_LENGTH 16)
 
 (defn- relying-party [origin]
   (when-not (approval/https-origin? origin) (throw (ex-info "invalid approval origin" {})))
@@ -34,29 +40,77 @@
 
 (defn open
   ([conn origin bootstrap clock] (open conn origin bootstrap clock nil (fn [_ _ _])))
-  ([conn origin {:keys [code-hash expires]} clock witness! record-counter!]
-   (when-not (and (code-hash? code-hash) (pos-int? expires))
+  ([conn origin {:keys [code-hash expires] :as bootstrap} clock witness! record-counter!]
+   (when (and bootstrap (not (and (code-hash? code-hash) (pos-int? expires))))
      (throw (ex-info "invalid enrollment settings" {})))
    {:conn conn :rp (relying-party origin) :clock clock :witness! witness! :record-counter! record-counter!
-    :ceremony (atom {:kind :bootstrap :code-hash code-hash :expires expires})}))
+    :active-keys store/active-keys
+    :ceremony (atom (when bootstrap {:kind :bootstrap :code-hash code-hash :expires expires}))}))
 
-(defn issue-backup! [{:keys [conn clock ceremony]} code-hash]
+(defn backup-result! [{:keys [conn clock ceremony]} code-hash]
   (if-not (and ceremony (code-hash? code-hash))
-    "unavailable"
+    {:status "unavailable"}
     (locking conn
-      (case (count (store/active-keys conn))
-        0 "unavailable"
-        1 (do (reset! ceremony {:kind :backup :code-hash code-hash :expires (+ (clock) LIFETIME_MS)})
-              "issued")
-        "full"))))
+      (let [active (count (store/active-keys conn))]
+        (case active
+          0 {:status "unavailable"}
+          1 (do (reset! ceremony {:kind :backup :code-hash code-hash :expires (+ (clock) LIFETIME_MS)})
+                {:status "issued"})
+          (cond-> {:status "full"} (< ROOT_LIMIT active) (assoc :active active)))))))
 
-(defn- authorized? [{:keys [conn clock ceremony]} code]
-  (let [{:keys [kind code-hash expires]} @ceremony]
-    (and kind (string? code) (<= 1 (count code) 128) (< (clock) expires)
-         (MessageDigest/isEqual (integrity/utf8 code-hash) (integrity/utf8 (integrity/hash-edn code)))
-         (case kind
-           :bootstrap (not (store/enrolled? conn))
-           :backup (= 1 (count (store/active-keys conn)))))))
+(defn issue-backup! [enrollment code-hash] (:status (backup-result! enrollment code-hash)))
+
+(defn label-available? [keys label]
+  (and (approval/label? label) (not-any? #(or (= label (:label %)) (= label (:id %))) keys)))
+
+(defn -new-page-code []
+  (let [random (SecureRandom.)]
+    ;; Each Crockford digit contributes five independent random bits.
+    (apply str (repeatedly PAGE_CODE_LENGTH #(.charAt CROCKFORD (.nextInt random 32))))))
+
+(defn issue-page! [{:keys [clock ceremony]} label {issuer :id by :label}]
+  ;; Called under the broker and connection locks, after the assertion commits.
+  (let [code (-new-page-code)]
+    (reset! ceremony {:kind :page :code-hash (integrity/hash-edn code) :expires (+ (clock) LIFETIME_MS)
+                      :label label :issuer issuer :by by :strikes 0})
+    (str/join "-" (map #(apply str %) (partition 4 code)))))
+
+(defn void-page-code! [{:keys [ceremony]} credential-id]
+  ;; Called under the connection lock, after the removal commits.
+  (let [{:keys [kind issuer]} @ceremony]
+    (when (and (= :page kind) (= issuer credential-id))
+      (reset! ceremony nil))))
+
+(defn- page-code [^String code]
+  (when (re-matches #"[A-Za-z0-9 -]+" code)
+    (let [canonical (-> (.toUpperCase code Locale/ROOT)
+                        (str/replace #"[ -]" "")
+                        (str/escape {\O \0 \I \1 \L \1}))]
+      (when (and (= PAGE_CODE_LENGTH (count canonical)) (every? (set CROCKFORD) canonical))
+        canonical))))
+
+(defn- code-matches? [kind hash code]
+  (when (and (string? code) (<= 1 (count code) 128))
+    (when-let [code (if (= :page kind) (page-code code) code)]
+      (MessageDigest/isEqual (integrity/utf8 hash) (integrity/utf8 (integrity/hash-edn code))))))
+
+(defn- accept-code! [{:keys [clock ceremony]} code]
+  (when-let [{:keys [kind code-hash expires strikes]} @ceremony]
+    (cond
+      (<= expires (clock)) (do (reset! ceremony nil) false)
+      (code-matches? kind code-hash code) true
+      (= :page kind) (do (if (>= (inc strikes) PAGE_STRIKES)
+                           (reset! ceremony nil)
+                           (swap! ceremony update :strikes inc)) false))))
+
+(defn- available? [conn keys {:keys [kind label issuer]}]
+  (case kind
+    :bootstrap (not (store/enrolled? conn))
+    :backup (= 1 (count keys))
+    :page (and (some #(= issuer (:id %)) keys)
+               (< (count keys) PAGE_LIMIT)
+               (label-available? keys label))
+    false))
 
 (defn- creation-options [^RelyingParty rp label]
   (let [user (-> (UserIdentity/builder) (.name label) (.displayName label)
@@ -68,12 +122,18 @@
     (.startRegistration rp (-> (StartRegistrationOptions/builder) (.user user)
                               (.authenticatorSelection selection) (.timeout LIFETIME_MS) .build))))
 
-(defn begin! [{:keys [conn rp clock ceremony] :as enrollment} code label]
+(defn begin! [{:keys [conn rp clock ceremony active-keys] :as enrollment} code supplied-label]
   (locking conn
-    (when (and (string? label) (re-matches #"[a-zA-Z0-9_-]{1,64}" label) (authorized? enrollment code))
-      (let [^PublicKeyCredentialCreationOptions options (creation-options rp label)]
-        (swap! ceremony assoc :options options :options-expires (+ (clock) LIFETIME_MS))
-        (json/read-json (.toCredentialsCreateJson options))))))
+    (when (accept-code! enrollment code)
+      (let [{:keys [kind label] :as current} @ceremony
+            label (if (= :page kind) label supplied-label)]
+        (when (available? conn (active-keys conn) current)
+          (cond
+            (nil? label) {"status" "name-required"}
+            (approval/label? label)
+            (let [^PublicKeyCredentialCreationOptions options (creation-options rp label)]
+              (swap! ceremony assoc :options options :options-expires (+ (clock) LIFETIME_MS))
+              (json/read-json (.toCredentialsCreateJson options)))))))))
 
 (defn- verified-key [^RelyingParty rp ^PublicKeyCredentialCreationOptions options proof]
   (try
@@ -92,19 +152,28 @@
              :count (.getSignatureCount result)}))))
     (catch Exception _ nil)))
 
-(defn finish! [{:keys [conn rp clock ceremony witness! record-counter!] :as enrollment} code proof]
+(defn finish! [{:keys [conn rp clock ceremony witness! record-counter! active-keys] :as enrollment} code proof]
   (locking conn
-    (let [{:keys [options options-expires]} @ceremony]
-      (if (and options (< (clock) options-expires) (authorized? enrollment code)
-               (when-let [{:keys [registration count]} (verified-key rp options proof)]
-                 (store/transaction! conn witness! #(Instant/ofEpochMilli (clock))
-                   (fn [tx]
-                     (when (and (< (clock) options-expires) (authorized? enrollment code) (store/enroll-key! tx registration))
-                       (record-counter! tx (:id registration) count)
-                       (store/audit! tx {:event :key/registered :key (:label registration)})
-                       true)))))
-        (do (reset! ceremony nil) "registered")
-        "refused"))))
+    (if (accept-code! enrollment code)
+      (let [{:keys [kind by expires options options-expires] :as current} @ceremony]
+        (if (and options (< (clock) options-expires) (available? conn (active-keys conn) current)
+                 (when-let [{:keys [registration count]} (verified-key rp options proof)]
+                   (store/transaction! conn witness! #(Instant/ofEpochMilli (clock))
+                     (fn [tx]
+                       (let [now (clock)
+                             {:keys [id label]} registration
+                             keys (active-keys tx)
+                             limit (if (= :page kind) PAGE_LIMIT ROOT_LIMIT)]
+                         (when (and (< now (min expires options-expires)) (available? tx keys current)
+                                    (label-available? keys label)
+                                    (not-any? #(or (= id (:id %)) (= id (:label %))) keys)
+                                    (store/enroll-key! tx (assoc registration :added-at now) limit))
+                           (record-counter! tx id count)
+                           (store/audit! tx (cond-> {:event :key/registered :key label} by (assoc :by by)))
+                           true))))))
+          (do (reset! ceremony nil) "registered")
+          "refused"))
+      "refused")))
 
 (defn revoke!
   ([conn key-id] (revoke! conn nil key-id))
