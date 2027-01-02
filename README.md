@@ -218,8 +218,10 @@ config, set `:vault {:approval-origin "https://approve.example:8443"}` to your
 actual tailnet approval origin. `isaac approvals` lists the broker-written
 summaries under `vault`. When Isaac approval notifications are enabled, the
 vault supplies the message, and Isaac links to the request at the configured
-approval origin. A repeat of the same request from the same asker may be quiet
-for an hour after an unanswered request or a denial. Quiet requests still
+approval origin. A repeat of the same action and site (and the same checkout
+maximum) is quiet while the earlier notification is waiting, until an hour
+has passed since an unanswered notification, or for an hour after a denial.
+An approval lets the oldest waiting repeat notify. Quiet requests still
 appear in **Waiting** and can be approved or denied there. The approval relay
 accepts WebAuthn assertion JSON, **not** the terminal passphrase.
 `isaac vault approve REQ-ID` runs the installed

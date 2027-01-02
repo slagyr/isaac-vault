@@ -212,11 +212,12 @@
 (defn- pending-summary [{:keys [id expires] :as row}]
   {:id id :summary (request/summary row) :expires (str (Instant/ofEpochMilli expires))})
 
-(defn pending [{:keys [name] :as broker}]
-  (let [now (now-ms broker)
-        vault-name (when (not= DEFAULT_NAME name) name)]
-    (mapv #(assoc (pending-summary %) :message (notice/message vault-name now %) :quiet (:quiet %))
-          (waiting-at broker now))))
+(defn pending [{:keys [lock name] :as broker}]
+  (locking lock
+    (let [now (now-ms broker)
+          vault-name (when (not= DEFAULT_NAME name) name)]
+      (mapv #(assoc (pending-summary %) :message (notice/message vault-name now %) :quiet (nil? (:noticed-at %)))
+            (waiting-at broker now)))))
 
 (defn pending-request [broker id]
   (let [row (get @(:requests broker) id)]
@@ -322,12 +323,28 @@
           (assoc row :status "executing" :authorized-at now :authorization authorization)
           (assoc row :status "pending"))))))
 
-(defn- mark-notice! [{:keys [notice-history]} row]
-  (if (= "pending" (:status row))
-    (let [[history quiet?] (notice/opened @notice-history row)]
-      (reset! notice-history history)
-      (assoc row :quiet quiet?))
-    (do (swap! notice-history notice/approved row) row)))
+(defn- matching-pending [{:keys [requests]} now row]
+  (let [scope (notice/scope row)]
+    (filter #(and (pending? now %) (= scope (notice/scope %))) (vals @requests))))
+
+(defn- open-notice! [{:keys [notice-history] :as broker} now row]
+  (if (or (some :noticed-at (matching-pending broker now row))
+          (notice/within-window? @notice-history now row))
+    row
+    (do (swap! notice-history notice/remember now row)
+        (assoc row :noticed-at now))))
+
+(defn- approval-notice! [{:keys [requests notice-history] :as broker} now row]
+  (if-let [oldest (first (sort-by notice/request-number (matching-pending broker now row)))]
+    (let [noticed-at (or (:noticed-at oldest) now)]
+      (swap! notice-history notice/remember noticed-at oldest)
+      (swap! requests assoc-in [(:id oldest) :noticed-at] noticed-at))
+    (swap! notice-history notice/clear row)))
+
+(defn- denial-notice! [{:keys [requests notice-history] :as broker} now row]
+  (swap! notice-history notice/remember now row)
+  (when-let [lead (some #(when (:noticed-at %) %) (matching-pending broker now row))]
+    (swap! requests update (:id lead) dissoc :noticed-at)))
 
 (defn- create! [{:keys [requests limits recent lock] :as broker} {:keys [action] :as intent} policy]
   (locking lock
@@ -341,10 +358,13 @@
         (throttle! broker intent "rate limited" "rate-limit")
 
         :else
-        (let [row (mark-notice! broker (create-row! broker intent policy now))]
+        (let [created (create-row! broker intent policy now)
+              row (if (= "pending" (:status created)) (open-notice! broker now created) created)]
           (swap! recent assoc action (conj within-window now))
           (swap! requests assoc (:id row) row)
-          (when (= "executing" (:status row)) (refresh-retention! broker (:ref policy)))
+          (when (= "executing" (:status row))
+            (approval-notice! broker now row)
+            (refresh-retention! broker (:ref policy)))
           row)))))
 
 (defn- call-grant [{:keys [mac-key] :as broker} intent now]
@@ -378,7 +398,7 @@
               (let [now (now-ms broker)
                     intent (assoc intent :policy policy)]
                 (if-let [grant (call-grant broker intent now)]
-                  {:id (:id grant) :status "approved"}
+                  (do (approval-notice! broker now intent) {:id (:id grant) :status "approved"})
                   (ask-call! broker intent now))))
             :else (let [{:keys [id status] :as row} (create! broker intent policy)]
               (if (:error row) row {:id id :status (if (= "executing" status) (complete! broker row) status)})))
@@ -407,6 +427,7 @@
                          {:expires-at (:expires row) :terminal-id id}))
                      (transaction! broker #(grants/claim-call! % mac-key (current-verifier broker) intent now id)))]
       (when claimed?
+        (approval-notice! broker now intent)
         (when on-claim! (on-claim! claimed?))
         (when (or terminal? (= :per-use (:tier claimed?)))
           (refresh-retention! broker (get-in intent [:policy :ref])))
@@ -531,7 +552,7 @@
 
 (defn approve!
   ([broker id proof] (approve! broker id nil proof))
-  ([{:keys [lock requests notice-history] :as broker} id choice proof]
+  ([{:keys [lock requests] :as broker} id choice proof]
    (let [execution (locking lock
                      (when-let [row (get @requests id)]
                        (let [nonce (when choice (get-in row [:browser-nonces choice]))
@@ -542,8 +563,8 @@
                                           (refuse! % id "bad-challenge")
                                           (authorize! % broker attempt proof)))]
                          (when claimed
-                           (swap! notice-history notice/approved claimed)
                            (swap! requests assoc id (dissoc claimed :browser-nonces))
+                           (approval-notice! broker (now-ms broker) claimed)
                            (refresh-retention! broker (get-in claimed [:policy :ref]))
                            claimed))))]
      (if execution (do (when-not (= "call" (:action execution)) (complete! broker execution)) "approved") "refused"))))
@@ -581,26 +602,26 @@
                          :authorization {:terminal-id id :expires-at (+ now session/LIFETIME_MS)}))))
           "refused")))))
 
-(defn approve-terminal! [{:keys [lock requests notice-history] :as broker} id verify!]
+(defn approve-terminal! [{:keys [lock requests] :as broker} id verify!]
   (let [outcome (locking lock
                   (let [row (get @requests id)
                         outcome (transaction! broker #(authorize-terminal! % broker id row verify!))]
                     (when (map? outcome)
-                      (swap! notice-history notice/approved outcome)
                       (swap! requests assoc id outcome)
+                      (approval-notice! broker (now-ms broker) outcome)
                       (refresh-retention! broker (get-in outcome [:policy :ref])))
                     outcome))]
     ;; No assertion exists to re-verify on grant reuse; terminal approval authorizes this request only.
     (if (map? outcome) (do (when-not (= "call" (:action outcome)) (complete! broker outcome)) "approved") outcome)))
 
-(defn deny! [{:keys [lock requests notice-history] :as broker} id]
+(defn deny! [{:keys [lock requests] :as broker} id]
   (locking lock
     (let [row (get @requests id)
           now (now-ms broker)]
       (if (pending? now row)
         (do (transaction! broker #(store/audit! % (action-event row :request/denied)))
-            (swap! notice-history notice/denied now row)
             (swap! requests assoc-in [id :status] "denied")
+            (denial-notice! broker now row)
             "denied")
         "refused"))))
 
