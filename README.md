@@ -469,12 +469,17 @@ recognize a password or code that those scripts disguise or split.
 Destination passkeys, push approval, CAPTCHA, and checkout are not supported
 by this executor.
 
-`finish` uses a conservative heuristic, not site-specific proof: it waits for
-visible editable password and recognizable sign-in code fields to be gone
-and requires a secure host-only cookie or local storage for the pin. It refuses
-an export containing a recognized password or whole code token, but permits a
-remembered username. `look` still blanks all vault-filled values, ignoring
-case and recognizing common URL, HTML, base64 and single/double JSON escapes.
+`finish` uses a conservative heuristic, not site-specific proof: it checks
+for visible editable password and recognizable sign-in code fields and
+requires a secure host-only cookie or local storage for the pin. After a code
+fill on the current page, ordinary filled boxes do not block handover unless
+they contain a filled password, a whole code or at least three consecutive
+characters from it, or the whole code across neighboring boxes in the same
+document. The code check ignores spaces and dashes. It waits briefly for
+same-page updates before checking. It refuses an export containing a recognized
+password or whole code token, but permits a remembered username. `look` still
+blanks all vault-filled values, ignoring case and recognizing common URL, HTML,
+base64 and single/double JSON escapes.
 A filled field stays blanked even if its type changes.
 
 The browser worker runs as the broker user with Chromium sandboxing enabled,

@@ -1,6 +1,6 @@
 import {randomUUID} from 'node:crypto';
 import {setTimeout as delay} from 'node:timers/promises';
-import {documentCommand} from './document.mjs';
+import {documentCommand, hasCodeInBoxes} from './document.mjs';
 import {redactor} from './redact.mjs';
 
 export function urlOrigin(url) {
@@ -10,6 +10,7 @@ export function urlOrigin(url) {
 const LABEL = '(filled by the vault)';
 const MAX_FRAMES = 12;
 const MAX_CONTROLS = 60;
+const FINISH_CODE_QUIET_MS = 500;
 const fail = (error, extra) => ({error, ...extra});
 const OFFSITE = 'not the approved site';
 const CHANGED = 'page changed; look again';
@@ -23,7 +24,8 @@ export async function login(page, context, pin, origins, stop, policy) {
   const shown = new Map();
   const guardedDocuments = new Map();
   let prepared;
-  let passwords = 0;
+  let passwordFills = 0;
+  const filledPasswords = new Set();
   let offsite = false;
   let navigation = 0;
   let lastLook = -1;
@@ -43,12 +45,16 @@ export async function login(page, context, pin, origins, stop, policy) {
   }
   page.on('domcontentloaded', touch);
 
-  async function settle() {
-    // A click may start a form navigation, fetch, or same-document update.
+  async function waitForQuiet(quietMs) {
     // Give active requests time to finish without waiting forever for polling sites.
     const deadline = Date.now() + 2500;
+    while (!offsite && Date.now() < deadline && (requests.size || Date.now() - activity < quietMs)) await delay(20);
+  }
+
+  async function settle() {
+    // A click may start a form navigation, fetch, or same-document update.
     touch();
-    while (!offsite && Date.now() < deadline && (requests.size || Date.now() - activity < 160)) await delay(20);
+    await waitForQuiet(160);
   }
 
   function closeOffsite() {
@@ -71,7 +77,7 @@ export async function login(page, context, pin, origins, stop, policy) {
       const {executionContextId} = await cdp.send('Page.createIsolatedWorld', {frameId, worldName: 'vault-sign-in'});
       const {result, exceptionDetails} = await cdp.send('Runtime.evaluate', {
         contextId: executionContextId,
-        expression: `(${documentCommand})(${JSON.stringify({...command, pin, token: command.token || randomUUID()})})`,
+        expression: `(${documentCommand})(${JSON.stringify({...command, pin, token: command.token || randomUUID()})}, ${hasCodeInBoxes})`,
         returnByValue: true,
       });
       if (!exceptionDetails && result.value) return result.value;
@@ -82,7 +88,11 @@ export async function login(page, context, pin, origins, stop, policy) {
   async function documents(op, frameTree) {
     const tree = flatten(frameTree ?? (await cdp.send('Page.getFrameTree')).frameTree);
     const guard = guardedDocuments.get(tree[0].loaderId);
-    const command = {op, guarded: Boolean(guard), codeFilled: guard?.codeFilled};
+    const command = {op, guarded: Boolean(guard)};
+    if (op === 'challenge') {
+      command.codes = [...(guard?.codes ?? [])];
+      command.passwords = command.codes.length ? [...filledPasswords] : [];
+    }
     const pinned = tree.filter(frame => urlOrigin(frame.url) === pin).slice(0, MAX_FRAMES);
     const snapshots = await Promise.all(pinned.map(async ({id}) => ({frameId: id, ...await inFrame(id, command)})));
     const fields = snapshots.flatMap(({frameId, token, fields = []}) => fields.map(field => ({frameId, token, ...field})));
@@ -138,7 +148,7 @@ export async function login(page, context, pin, origins, stop, policy) {
   }
 
   async function interact({op, on, value}) {
-    if (op === 'prepare' && value === 'password' && passwords >= 3) return fail('password fill limit reached');
+    if (op === 'prepare' && value === 'password' && passwordFills >= 3) return fail('password fill limit reached');
     const {field, ...error} = await target(on, f => op === 'click' || f.kind !== 'button');
     if (!field) return error;
     const audit = {label: summary(field).label || '(unlabeled)'};
@@ -161,16 +171,19 @@ export async function login(page, context, pin, origins, stop, policy) {
     let guard = guardedDocuments.get(loaderId);
     if (!guard) {
       await documents('remember', frameTree);
-      guard = {codeFilled: false};
+      guard = {codes: new Set()};
       guardedDocuments.set(loaderId, guard);
     }
     if (intent.before !== navigation) return fail(CHANGED);
     const isCode = field === 'one-time-code';
-    guard.codeFilled ||= isCode;
+    if (isCode) guard.codes.add(value);
     secrets.add(value, {spacedCode: isCode});
     policy.add(field, value);
     if (field !== 'username') exportGuard.add(value, {token: isCode});
-    if (field === 'password') passwords++;
+    if (field === 'password') {
+      passwordFills++;
+      filledPasswords.add(value);
+    }
     // Audit labels from before the fill are scrubbed again with the newly read value.
     const result = await inFrame(frameId, {op: 'fill', token, id, field, value});
     if (result.ok) await settle();
@@ -180,6 +193,12 @@ export async function login(page, context, pin, origins, stop, policy) {
   async function finish() {
     const address = page.url();
     const before = navigation;
+    const {frameTree} = await cdp.send('Page.getFrameTree');
+    if (guardedDocuments.get(frameTree.frame.loaderId)?.codes.size) {
+      // A same-document Verify click can replace its controls on a timer,
+      // after network activity stops. Scan the current frames after a quiet window.
+      await waitForQuiet(FINISH_CODE_QUIET_MS);
+    }
     const {snapshots, incomplete} = await documents('challenge');
     if (incomplete || !snapshots.length || snapshots.some(doc => doc.challenge !== false)) return fail('not signed in');
     const state = await context.storageState();

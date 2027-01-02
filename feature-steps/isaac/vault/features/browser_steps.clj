@@ -15,5 +15,7 @@
 (defthen "the collected session has cookies only for \"{domain:string}\"" browser-helpers/cookie-domain)
 
 (defgiven "practice site \"{origin:string}\" asks for each part on its own page" browser-helpers/pages!)
+(defgiven "practice site \"{origin:string}\" signs in on one page and then shows \"{label:string}\" holding \"{value:string}\""
+  browser-helpers/one-page!)
 (defwhen "the agent works sign-in \"{id:string}\":" browser-helpers/work!)
 (defthen "the agent sees these fields:" browser-helpers/fields)

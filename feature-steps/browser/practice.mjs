@@ -37,7 +37,7 @@ const codeSpreadForm = mode => {
         const iframe = document.createElement('iframe');
         iframe.src = '/code-fragment';
         iframe.onload = () => {
-          iframe.contentDocument.querySelector('input').value = code.slice(-2);
+          iframe.contentDocument.querySelector('input').value = code.slice(-3);
           document.querySelector('#status').textContent = 'Distribution complete';
         };
         document.body.append(iframe);
@@ -92,6 +92,47 @@ const escapedMirrors = `<h1></h1><script>document.querySelector('#password').add
     const p = document.createElement('p'); p.textContent = text; document.body.append(p);
   }
 });</script>`;
+const homeBoxes = ({boxes = [], delay = 0} = {}) => {
+  const settings = JSON.stringify({boxes, delay}).replace(/</g, '\\u003c');
+  return `
+  const {boxes, delay} = ${settings};
+  function renderBoxes(root) {
+    const render = () => {
+      for (const {label, value, type = 'text', autocomplete, readOnly} of boxes) {
+        const box = document.createElement('input');
+        box.type = type;
+        box.value = value;
+        box.setAttribute('aria-label', label);
+        if (autocomplete) box.autocomplete = autocomplete;
+        if (readOnly) box.readOnly = true;
+        root.append(box);
+      }
+    };
+    if (delay) setTimeout(render, delay);
+    else render();
+  }`;
+};
+const onePageForm = site => {
+  const next = {'/identify': form('/sign-in', password, 'Next'), '/sign-in': codeForm};
+  const {placement} = site.onePage;
+  const home = placement === 'frame' ? 'document.body.append(Object.assign(document.createElement("iframe"), {src: "/home-boxes"}));' :
+    placement === 'shadow' ? 'renderBoxes(document.querySelector("section").attachShadow({mode: "open"}));' :
+    'renderBoxes(document.querySelector("section"));';
+  return form('/identify', username, 'Next') + `<script>
+  ${homeBoxes(site.onePage)}
+  document.addEventListener('submit', async event => {
+    event.preventDefault();
+    const {target} = event;
+    const response = await fetch(target.action, {method: 'POST', body: new URLSearchParams(new FormData(target))});
+    if (!response.ok) return;
+    const path = new URL(target.action).pathname;
+    if (path !== '/verify') target.outerHTML = ${JSON.stringify(next)}[path];
+    else {
+      target.outerHTML = '<h1>Signed in</h1><section></section>';
+      ${home}
+    }
+  });</script>`;
+};
 const cookie = 'voyage=welcome-aboard; Secure; HttpOnly; SameSite=Lax; Path=/';
 const headers = {'content-type': 'text/html'};
 
@@ -107,12 +148,12 @@ async function fixtures(sites, signIns, route) {
   if (request.method() === 'POST') {
     const fields = new URLSearchParams(request.postData());
     if (pathname === '/identify') {
-      if (site?.username !== fields.get('username')) return html(form('/identify', username, 'Next'));
+      if (site?.username !== fields.get('username')) return html(form('/identify', username, 'Next'), {}, 401);
       return html(form('/sign-in', password, 'Next'), {'set-cookie': 'identified=yes; Secure; HttpOnly; Path=/'});
     }
     if (pathname === '/sign-in') {
       if (signIns) await appendFile(signIns, `${origin}\n`, {mode: 0o600});
-      const identified = site?.pages ? await hasCookie('identified=yes') : site?.username === fields.get('username');
+      const identified = site?.pages || site?.onePage ? await hasCookie('identified=yes') : site?.username === fields.get('username');
       if (!site || !identified || site.password !== fields.get('password')) {
         return html(site?.pages ? form('/sign-in', password, 'Next') : plain, {}, 401);
       }
@@ -122,6 +163,7 @@ async function fixtures(sites, signIns, route) {
                (site.six ? Array.from({length: 6}, (_, i) => fields.get(`digit-${i}`)).join('') : fields.get('code')) !== site['one-time-code']) {
       return html(site?.six ? sixForm : codeForm, {}, 401);
     }
+    if (site.onePage) return html('', {'set-cookie': cookie});
     const destination = site.pages ? '/bridge' : '/entries';
     return site.script ? html(destination, {'set-cookie': cookie}) : redirect(destination, {'set-cookie': cookie});
   }
@@ -130,6 +172,7 @@ async function fixtures(sites, signIns, route) {
     if (site?.embed) return html(`<iframe src="${site.embed}/sign-in"></iframe>`);
     if (site?.same) return html('<iframe src="/embedded"></iframe>');
     if (site?.['wrong-action']) return html(plain.replace('action="/sign-in"', `action="${site['wrong-action']}/sign-in"`));
+    if (site?.onePage) return html(onePageForm(site));
     if (site?.pages) return html(form('/identify', username, 'Next'));
     if (site?.formScript) return html(`<script defer src="${site.formScript}/form.js"></script>`);
     const external = site?.external ? `<h1>Waiting</h1><a href="${site.external}/extra-cookie">Leave site</a>
@@ -143,6 +186,8 @@ async function fixtures(sites, signIns, route) {
     return html(site?.script ? scriptForm : plain + (site?.mirror ? mirrors : '') + (site?.escapedMirrors ? escapedMirrors : '') + (site?.fieldSpread ? fieldSpread(site.fieldSpread) : '') + external,
       site?.guest ? {'set-cookie': 'visitor=anonymous; Secure; Path=/'} : {});
   }
+  if (pathname === '/home-boxes' && site?.onePage) return html(`<body><script>${homeBoxes(site.onePage)}
+    renderBoxes(document.body);</script>`);
   if (pathname === '/code-fragment') return html(input('fragment', 'Code fragment'));
   if (pathname === '/embedded') return html(plain);
   if (site && ['/entries', '/bridge'].includes(pathname)) {
