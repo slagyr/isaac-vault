@@ -84,7 +84,8 @@
             events (store/audit-events (:conn service))]
         (should= {"error" ANSWER} reply)
         (should= ["prepare"] (mapv :op @@sent))
-        (should= {:event :sign-in/fill :id "req-1" :site "orchard" :sign-in "s-1"} (last events))
+        (should= {:event :sign-in/fill :id "req-1" :site "orchard" :sign-in "s-1" :time (str NOW)}
+                 (last events))
         (should= [(expected-log "password" 1 "other") (expected-log "password" 2 "other")]
                  (log-entries (str @stderr)))
         (doseq [marker MARKERS output [(str @stderr) (pr-str reply) (pr-str events)]]
@@ -124,7 +125,8 @@
         (should= 1 @calls)
         (should= {:status "failed" :result ANSWER} (broker/status service "req-1"))
         (should= [(expected-log "password" 1 "not-found")] (log-entries (str @stderr)))
-        (should= {:event :action/failed :id "req-1" :action "checkout" :site "orchard" :reason "execution-failed"}
+        (should= {:event :action/failed :id "req-1" :action "checkout" :site "orchard" :reason "execution-failed"
+                  :time (str NOW)}
                  (last (store/audit-events (:conn service)))))))
 
   (it "retries a staged legacy read once and logs both failures"

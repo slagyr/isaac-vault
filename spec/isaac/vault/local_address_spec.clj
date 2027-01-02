@@ -449,7 +449,7 @@
     (let [audit (await! #(let [event (last (store/audit-events (:conn @service)))]
                             (when (= :call/streamed (:event event)) event)))]
       (should= {:event :call/streamed :time "2027-01-01T12:00:00Z" :pass "runner" :site "fruit" :method "POST"
-                :path "/fruit" :code 200 :bytes 5} audit)
+                :path "/fruit" :code 200 :bytes 5 :outcome :used} audit)
       (should= (:seq (store/audit-head (:conn @service))) (:seq (last @@witnessed)))))
   (it "opens a new connection when the server retires a warm one"
     (approve! @service @credential)

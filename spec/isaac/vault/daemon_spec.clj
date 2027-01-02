@@ -165,7 +165,7 @@
 
 (describe "Approval POST origin refusals"
   (it "rejects bad origins before reading the body and audits only safe fields"
-    (with-daemon {}
+    (with-daemon {:clock #(Instant/parse "2026-12-30T12:00:00Z")}
       (fn [{:keys [broker]} _]
         (doseq [[route origins] [["/approve/req-1" ["null"]]
                                  ["/deny/req-2" [ORIGIN "https://unexpected.example"]]]]
@@ -173,8 +173,10 @@
                                                       #(throw (AssertionError. "unexpected body read")))]
             (should= 403 status)
             (should= {"status" "refused"} (json/read-json body))))
-        (should= [{:event :request/refused :id "req-1" :operation "approve" :reason "bad-http-origin"}
-                  {:event :request/refused :id "req-2" :operation "deny" :reason "bad-http-origin"}]
+        (should= [{:event :request/refused :id "req-1" :operation "approve" :reason "bad-http-origin"
+                   :time "2026-12-30T12:00:00Z"}
+                  {:event :request/refused :id "req-2" :operation "deny" :reason "bad-http-origin"
+                   :time "2026-12-30T12:00:00Z"}]
                  (store/audit-events (:conn broker))))))
 
   (it "samples origin refusals once per operation per minute across request IDs"

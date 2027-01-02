@@ -170,17 +170,21 @@
            [:button {:type "button" :class "end" :data-confirm true} "End it"]
            [:button {:type "button" :class "deny" :data-keep true} "Keep"]]])])))
 
-(defn activity-page [{:keys [vault days waiting]}]
-  (document {:vault vault :tab :activity :title "Activity" :waiting waiting}
+(defn activity-page [{:keys [days more?] :as page}]
+  (document (assoc page :tab :activity :title "Activity" :product? false)
     [:h1 "Activity"]
+    (when more? [:p {:class "notice"} "Showing the latest 200 lines. There is more activity in the last seven days."])
     (if (empty? days)
-      (empty-state :activity "Nothing has happened yet")
+      (empty-state :activity "Nothing has happened in the last seven days")
       (for [[day rows] days]
         [:section [:h2 day]
          [:ol {:class "log"}
-          (for [{:keys [kind what site time by]} rows]
+          (for [{:keys [kind what site time by detail times]} rows]
             [:li {:class (name kind)} [:span {:class "dot"} (icon (case kind :ok :check :no :cross :use :call :login :login))]
-             [:p [:b what] " " site (when by [:span {:class "by"} by])] [:time time]])]]))))
+             [:p [:b what] (when site [" " site])
+              (when (or by detail times)
+                [:span {:class "by"} (str/join " · " (remove nil? [detail by (when times (str times " times"))]))])]
+             [:time time]])]]))))
 
 (defn devices-page [{:keys [vault devices waiting]}]
   (document {:vault vault :tab :devices :title "Devices" :waiting waiting}

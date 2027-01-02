@@ -22,13 +22,11 @@ Feature: Activity — what was approved, denied, ended and used
       | crew   | scrapper |
       | length | 30 days  |
 
-  @wip
   Scenario: a vault where nothing was decided says so
     When the client opens the page "/activity"
     Then the page status is 200
     And the page contains "Nothing has happened in the last seven days"
 
-  @wip
   Scenario: an approval shows the site, the time and the device that gave it
     Given key "stella-phone" approved "req-1"
     When the client opens the page "/activity"
@@ -39,20 +37,17 @@ Feature: Activity — what was approved, denied, ended and used
     And the page does not contain "cordelia"
     And the page does not contain "marmalade-hunter2"
 
-  @wip
   Scenario: a denial is shown
     Given key "stella-phone" denied "req-1"
     When the client opens the page "/activity"
     Then the page contains "Denied"
 
-  @wip
   Scenario: an ended approval is shown
     Given key "stella-phone" approved "req-1"
     And the grant for "req-1" is revoked
     When the client opens the page "/activity"
     Then the page contains "Ended"
 
-  @wip
   Scenario: repeated uses on one day are one line with a count
     Given key "stella-phone" approved "req-1"
     And the agent requested:
@@ -65,7 +60,6 @@ Feature: Activity — what was approved, denied, ended and used
     Then the page contains "Signed in"
     And the page contains "3 times"
 
-  @wip
   Scenario: what happened more than seven days ago is not shown
     Given key "stella-phone" denied "req-1"
     And the broker clock is "2027-01-09T12:00:00Z"

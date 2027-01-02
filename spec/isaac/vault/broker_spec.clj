@@ -37,7 +37,8 @@
       (sut/request! broker "login" {:site "orchard"})
       (should= {:error "too many pending"} (sut/request! broker "login" {:site "orchard"}))
       (should= ["req-1"] (mapv :id (sut/pending broker)))
-      (should= {:event :request/throttled :reason "pending-cap" :action "login" :site "orchard"}
+      (should= {:event :request/throttled :reason "pending-cap" :action "login" :site "orchard"
+                :time "2026-12-21T12:00:00Z"}
                (last (store/audit-events (:conn broker))))
       (swap! @clock #(.plusSeconds % 300))
       (should= {:id "req-2" :status "pending"} (sut/request! broker "login" {:site "orchard"}))))

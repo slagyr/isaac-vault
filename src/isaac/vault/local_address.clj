@@ -149,7 +149,9 @@
                  (vswap! audit assoc :bytes (wire/write-error! out code error id)))
         {:keys [reply intent grant key discard-key! key-live? generation] :as prepared}
         (broker/prepare-stream! broker site target pass-name)]
-    (if reply (broker-error! reply! reply)
+    (if reply
+      (do (when (= "call key unavailable" (:error reply)) (vswap! audit assoc :outcome :failed))
+          (broker-error! reply! reply))
         (let [settings (:policy intent)
               outbound (assoc (merge target staged) :headers (forwarded settings headers pass))
               sent? (volatile! false)
@@ -180,13 +182,16 @@
                                        (wire/chunk! out segment n)
                                        (vswap! audit update :bytes + n)
                                        (touch!))
-                             :finish! #(do (assert-open! state) (when @chunked? (wire/end! out)))
+                             :finish! #(do (assert-open! state) (when @chunked? (wire/end! out))
+                                           (vswap! audit assoc :outcome (if (<= 200 (:code @audit) 399) :used :failed)))
                              :touch! touch! :reject-key! discard-key!})))
             (catch Exception e
               (when (and (= :open (:status @state)) (not (:started? @audit)))
                 (if (:refused (ex-data e)) (reply! 403 "call not allowed" nil)
                     (reply! 502 "call may have gone through" nil))))
-            (finally (broker/finish-stream! broker stop)))))))
+            (finally
+              (when (and @sent? (nil? (:outcome @audit))) (vswap! audit assoc :outcome :failed))
+              (broker/finish-stream! broker stop)))))))
 
 (defn- handle! [{:keys [broker port passes failures ^Semaphore slots maximum
                        ^Semaphore upload-budget upload-block ^ScheduledThreadPoolExecutor timer] :as server}
@@ -244,7 +249,7 @@
         (.cancel alarm false)
         (.cancel head-alarm false)
         (let [{:keys [blank pass-value] :as event} @audit]
-          (broker/audit-stream! broker event (audit-blank blank pass-value)))))))
+          (broker/audit-stream! broker (update event :outcome #(or % :refused)) (audit-blank blank pass-value)))))))
 
 (defn- serve! [{:keys [^ServerSocket listener ^Semaphore peers workers active head-ms] :as server}]
   (try

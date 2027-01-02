@@ -57,8 +57,9 @@
     (reset! @answer {"ok" true "label" "Device name"})
     (should= {"ok" true} (operate! @service "type" {:on 2 :with "my-keyboard-text"}))
     (let [events (filter #(= "sign-in" (namespace (:event %))) (store/audit-events (:conn @service)))]
-      (should= [{:event :sign-in/look :id "req-1" :sign-in "s-1" :site "orchard"}
-                {:event :sign-in/type :id "req-1" :sign-in "s-1" :site "orchard" :field "Device name"}]
+      (should= [{:event :sign-in/look :id "req-1" :sign-in "s-1" :site "orchard" :time "2026-12-29T12:00:00Z"}
+                {:event :sign-in/type :id "req-1" :sign-in "s-1" :site "orchard" :field "Device name"
+                 :time "2026-12-29T12:00:00Z"}]
                events)))
 
   (it "keeps the sign-in open on a premature finish and closes it after handover"

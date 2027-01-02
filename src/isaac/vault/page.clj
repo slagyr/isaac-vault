@@ -1,19 +1,21 @@
 (ns isaac.vault.page
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
+            [isaac.vault.activity :as activity]
             [isaac.vault.broker :as broker]
             [isaac.vault.json :as json]
             [isaac.vault.length :as length]
             [isaac.vault.request :as request]
             [isaac.vault.view :as view])
-  (:import (java.net URI)))
+  (:import (java.net URI)
+           (java.time Instant ZoneId)))
 
 (def HEADERS {"Cache-Control" "no-store" "X-Content-Type-Options" "nosniff"
               "Content-Security-Policy" "default-src 'self'; frame-ancestors 'none'"
               "Referrer-Policy" "no-referrer"})
 
 (defn approval-route? [path]
-  (or (#{"/" "/approved" "/vault.css" "/approval.js"} path) (str/starts-with? path "/approval/")))
+  (or (#{"/" "/activity" "/approved" "/vault.css" "/approval.js"} path) (str/starts-with? path "/approval/")))
 
 (defn- resource [name] (slurp (io/resource (str "isaac/vault/" name)) :encoding "UTF-8"))
 (defn- reply [type body] [200 (assoc HEADERS "Content-Type" (str type "; charset=utf-8")) body])
@@ -61,7 +63,7 @@
         :else :answered))
 
 (defn- page-options [broker]
-  {:vault (get broker :name broker/DEFAULT_NAME) :product? true :tabs (take 2 view/TABS)})
+  {:vault (get broker :name broker/DEFAULT_NAME) :product? true :tabs (take 3 view/TABS)})
 
 (defn- approval-page [broker id]
   (when-let [row (broker/request-row broker id)]
@@ -80,6 +82,11 @@
                                                                      (str (brief remaining) " left"))
              :prefix (when (= :per-use tier) "Once · ") :days remaining :of (max remaining (- expires-at granted-at))))))
 
+(defn- activity-page [broker]
+  (let [now (Instant/ofEpochMilli (broker/page-now broker))
+        activity (activity/recent (:conn broker) now (ZoneId/systemDefault))]
+    (html (view/activity-page (merge (page-options broker) activity {:waiting (count (broker/waiting-rows broker))})))))
+
 (defn response [broker origin method path hosts origins]
   (let [allowed? (and (= "GET" method) (= [(.getAuthority (URI. origin))] (vec hosts))
                       (or (empty? origins) (= [origin] (vec origins))))]
@@ -90,6 +97,7 @@
             "/approved" (let [now (broker/page-now broker)]
                           (html (view/approved-page (assoc (page-options broker) :waiting (count (broker/waiting-rows broker))
                                                           :approvals (mapv #(approved-data now %) (broker/approved broker))))))
+            "/activity" (activity-page broker)
             "/vault.css" (reply "text/css" (resource "vault.css"))
             "/approval.js" (reply "text/javascript" (resource "approval.js"))
             (let [[_ id state] (re-matches #"/approval/(req-[1-9][0-9]{0,18})(/state)?" path)]

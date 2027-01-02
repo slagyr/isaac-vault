@@ -130,7 +130,7 @@
 (defn revoke! [tx key id]
   (when-let [row (first (store/query tx ["SELECT * FROM grants WHERE id = ? AND state IN ('active','spent')" id]))]
     (when (and (matches-tag? key row) (change-state! tx key row "revoked"))
-      (store/audit! tx {:event :grant/revoked :id id})
+      (store/audit! tx (assoc (select-keys row [:id :site :action]) :event :grant/revoked))
       true)))
 
 (defn live-until

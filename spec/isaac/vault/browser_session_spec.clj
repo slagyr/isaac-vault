@@ -29,7 +29,7 @@
     (should= {:session STATE} (api/agent @service COLLECT))
     (should= [{:origin PIN}] @@closed)
     (should= {:error "unknown session"} (api/agent @service COLLECT))
-    (should= {:event :session/collected :id "req-1" :site "orchard"}
+    (should= {:event :session/collected :id "req-1" :site "orchard" :time "2026-12-29T12:00:00Z"}
              (last (store/audit-events (:conn @service)))))
 
   (it "drops an uncollected session at five minutes"

@@ -275,5 +275,12 @@ test('WebKit shows the live approval and ends it after keyboard confirmation', a
     await statusIs(page, 'Approval ended. No agent can use anything.');
     await page.reload();
     await page.getByText('No agent can use anything', {exact: true}).waitFor();
+    const tabs = page.getByRole('navigation', {name: 'Vault'});
+    assert.equal(await tabs.getByRole('link', {name: 'Devices'}).count(), 0);
+    await tabs.getByRole('link', {name: 'Activity', exact: true}).click({timeout: ACTION_TIMEOUT});
+    assert.equal(new URL(page.url()).pathname, '/activity');
+    assert.equal(await tabs.getByRole('link', {name: 'Activity', exact: true}).getAttribute('aria-current'), 'page');
+    await page.locator('main').getByText('Ended', {exact: true}).waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
   });
 });

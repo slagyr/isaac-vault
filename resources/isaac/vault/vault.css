@@ -104,7 +104,8 @@ progress::-moz-progress-bar { background: var(--go); }
 .log li { display: flex; align-items: center; gap: 12px; padding: 12px 14px; }
 .log li + li { border-top: 1px solid var(--line); }
 .log p { flex: 1; min-width: 0; overflow-wrap: anywhere; }
-.log time, .by { color: var(--soft); font-size: 15px; white-space: nowrap; }
+.log time, .by { color: var(--soft); font-size: 15px; }
+.log time { white-space: nowrap; }
 .by { display: block; }
 .dot { display: grid; color: var(--soft); }
 .ok .dot { color: var(--go); } .no .dot { color: var(--stop); }
