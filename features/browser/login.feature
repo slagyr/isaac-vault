@@ -72,6 +72,43 @@ Feature: Browser login — the agent reads the page, the vault types the secrets
       | finish |          |               |
     Then the collected session opens "https://helm.marigold.example/bridge" signed in as "cordelia"
 
+  @wip
+  Scenario: a site that never leaves its page may show a filled box once signed in
+    Given practice site "https://helm.marigold.example" signs in on one page and then shows "Quantity" holding "1"
+    And the agent requested:
+      | action | login |
+      | site   | helm  |
+    And key "stella-phone" approved "req-1"
+    When the agent works sign-in "s-1":
+      | do     | on       | with          |
+      | fill   | Username | username      |
+      | click  | Next     |               |
+      | fill   | Password | password      |
+      | click  | Next     |               |
+      | fill   | Code     | one-time-code |
+      | click  | Verify   |               |
+      | finish |          |               |
+    Then the collected session opens "https://helm.marigold.example/bridge" signed in as "cordelia"
+
+  @wip
+  Scenario: a box that still holds the code means the sign-in is not finished
+    Given practice site "https://helm.marigold.example" signs in on one page and then shows "Quantity" holding "424242"
+    And the agent requested:
+      | action | login |
+      | site   | helm  |
+    And key "stella-phone" approved "req-1"
+    When the agent works sign-in "s-1":
+      | do     | on       | with          |
+      | fill   | Username | username      |
+      | click  | Next     |               |
+      | fill   | Password | password      |
+      | click  | Next     |               |
+      | fill   | Code     | one-time-code |
+      | click  | Verify   |               |
+      | finish |          |               |
+    Then the agent response is:
+      | error | not signed in |
+
   Scenario: the agent sees what it typed, and never what the vault filled
     Given the agent requested:
       | action | login   |
