@@ -223,12 +223,12 @@ async function exerciseDevices(context, page) {
     await statusIs(tablet, 'Passkey registered.');
     await tablet.getByRole('link', {name: 'Devices', exact: true}).click();
     const remove = tablet.getByRole('button', {name: 'Remove spare-tablet'});
-    await remove.press('Enter');
+    await postFromPage(tablet, () => remove.click(), '/devices/options', 200);
     const group = tablet.getByRole('group', {name: 'Confirm removal of spare-tablet'});
     await group.getByText('Removing this device ends 0 approvals.').waitFor();
     await group.getByRole('button', {name: 'Keep'}).press('Escape');
     assert.equal(await remove.evaluate(node => document.activeElement === node), true);
-    await remove.press('Enter');
+    await postFromPage(tablet, () => remove.click(), '/devices/options', 200);
     await postFromPage(tablet, () => group.getByRole('button', {name: 'Confirm with passkey'}).click(),
       '/devices/confirm', 200);
     await tablet.getByText('spare-tablet', {exact: true}).waitFor({state: 'detached'});
