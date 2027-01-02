@@ -2,6 +2,8 @@
   (:require [clojure.edn :as edn]
             [isaac.vault.integrity :as integrity])
   (:import (java.sql Connection DriverManager PreparedStatement)
+           (java.time Instant)
+           (java.time.format DateTimeParseException)
            (org.sqlite SQLiteConfig)))
 
 (defn- prepare ^PreparedStatement [^Connection conn [sql & args]]
@@ -28,15 +30,18 @@
   (let [config (doto (SQLiteConfig.) (.setReadOnly true))]
     (.createConnection config (str "jdbc:sqlite:" path))))
 
+(def ^:dynamic *audit-clock* #(Instant/now))
+
 (defn transaction!
   ([conn f] (transaction! conn nil f))
-  ([conn witness! f]
+  ([conn witness! f] (transaction! conn witness! *audit-clock* f))
+  ([conn witness! clock f]
    (locking conn
      (execute! conn ["BEGIN IMMEDIATE"])
      (let [[result checkpoints]
            (try
              (let [prior (when witness! (:seq (first (query conn ["SELECT MAX(seq) AS seq FROM audit"]))))
-                   result (f conn)
+                   result (binding [*audit-clock* clock] (f conn))
                    checkpoints (when witness!
                                  (query conn ["SELECT seq, digest FROM audit WHERE seq > ? ORDER BY seq" (or prior 0)]))]
                (execute! conn ["COMMIT"])
@@ -64,6 +69,24 @@
     (execute! conn ["DROP TABLE approver_legacy"]))
   (create-approvers! conn))
 
+(defn audit-time ^Instant [value]
+  (when (string? value)
+    (try (Instant/parse value) (catch DateTimeParseException _ nil))))
+
+(defn- index-audit-time! [conn seq ^Instant time]
+  (execute! conn ["INSERT INTO audit_times (time_ms, seq) VALUES (?, ?)" (.toEpochMilli time) seq]))
+
+(defn- migrate-audit-times! [conn]
+  ;; Only streamed calls had timestamps before the index existed. Backfill the index
+  ;; once without updating the audit table, including its witnessed bodies/digests.
+  (when (empty? (query conn ["SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'audit_times'"]))
+    (execute! conn [(str "CREATE TABLE audit_times (time_ms INTEGER NOT NULL, seq INTEGER NOT NULL, "
+                         "PRIMARY KEY (time_ms, seq)) WITHOUT ROWID")])
+    (doseq [{:keys [seq body]} (query conn ["SELECT seq, body FROM audit WHERE instr(body, ':time ') > 0"])
+            :let [time (try (audit-time (:time (edn/read-string body))) (catch Exception _ nil))]
+            :when time]
+      (index-audit-time! conn seq time))))
+
 (defn open! ^Connection [path]
   (let [conn (DriverManager/getConnection (str "jdbc:sqlite:" path))]
     (try
@@ -78,7 +101,9 @@
                    (str "CREATE TABLE IF NOT EXISTS terminal_attempts (slot INTEGER PRIMARY KEY CHECK (slot = 1), "
                         "strikes INTEGER NOT NULL, locked_until INTEGER)")]]
         (execute! conn [sql]))
-      (transaction! conn migrate-approvers!)
+      (transaction! conn (fn [tx]
+                           (migrate-approvers! tx)
+                           (migrate-audit-times! tx)))
       conn
       (catch Exception e (.close conn) (throw e)))))
 
@@ -116,14 +141,39 @@
 (defn audit! [conn event]
   (let [{:keys [seq digest]} (audit-head conn)
         n (inc (or seq 0))
-        body (integrity/encode-edn (into (sorted-map) event))
+        time (*audit-clock*)
+        body (integrity/encode-edn (into (sorted-map) (assoc event :time (str time))))
         next-digest (integrity/hash-edn ["audit/v1" n digest body])]
     (execute! conn ["INSERT INTO audit (seq, body, digest) VALUES (?, ?, ?)" n body next-digest])
+    (index-audit-time! conn n time)
     {:seq n :digest next-digest}))
 
 (defn audit-events [conn]
   (locking conn
     (mapv (comp edn/read-string :body) (query conn ["SELECT body FROM audit ORDER BY seq"]))))
+
+(defn audit-window
+  "Reducible snapshot of the indexed time window [start, end), newest first.
+   Read short batches so grouping and decoding never hold the writer's lock."
+  [conn start end]
+  (let [max-seq (or (:seq (audit-head conn)) 0)
+        batch-size 128]
+    (reify clojure.lang.IReduceInit
+      (reduce [_ rf initial]
+        (loop [cursor [end 0] acc initial]
+          (let [page (locking conn
+                       (query conn (into [(str "SELECT t.time_ms, t.seq, a.body FROM audit_times t "
+                                               "CROSS JOIN audit a ON a.seq = t.seq "
+                                               "WHERE t.time_ms >= ? AND (t.time_ms, t.seq) < (?, ?) AND t.seq <= ? "
+                                               "ORDER BY t.time_ms DESC, t.seq DESC LIMIT ?") start]
+                                         (concat cursor [max-seq batch-size]))))
+                result (reduce (fn [acc {:keys [body]}] (let [next (rf acc (edn/read-string body))]
+                                                         (if (reduced? next) (reduced next) next)))
+                               acc page)]
+            (cond
+              (reduced? result) @result
+              (< (count page) batch-size) result
+              :else (recur ((juxt :time_ms :seq) (peek page)) result))))))))
 
 (defn verify-audit
   "Verify the local chain and, if supplied, a previously witnessed head from outside this database."
