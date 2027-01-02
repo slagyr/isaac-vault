@@ -1,6 +1,33 @@
+// Serialized into Chromium's isolated world with documentCommand. Only the
+// boolean result leaves the document; do not return field values for finish.
+export function hasCodeInBoxes(values, codes) {
+  const boxes = values.map(value => value.replace(/[\s-]/g, ''));
+  return codes.some(raw => {
+    const code = raw.replace(/[\s-]/g, '');
+    if (!code) return false;
+    const width = Math.min(3, code.length);
+    const fragments = new Set(Array.from({length: code.length - width + 1}, (_, i) => code.slice(i, i + width)));
+    let tail = '';
+    for (const box of boxes) {
+      for (let i = 0; i + width <= box.length; i++) {
+        if (fragments.has(box.slice(i, i + width))) return true;
+      }
+      // Only a full code can match across boxes. Keep just enough of the
+      // preceding run to check the boundary, and stop at empty boxes.
+      if (!box) tail = '';
+      else if (code.length > 1) {
+        const joined = tail + box.slice(0, code.length - 1);
+        if (joined.includes(code)) return true;
+        tail = (tail + box).slice(1 - code.length);
+      }
+    }
+    return false;
+  });
+}
+
 // Serialized into Chromium's isolated world. Its state is scoped to this
 // execution context/document and not visible to scripts in the page world.
-export function documentCommand({op, pin, token, id, field, value, guarded, codeFilled}) {
+export function documentCommand({op, pin, token, id, field, value, guarded, codes, passwords}, codeInBoxes) {
   const fail = error => ({error});
   try {
     if (origin !== pin || location.origin !== pin || top.origin !== pin || top.location.origin !== pin) {
@@ -60,9 +87,14 @@ export function documentCommand({op, pin, token, id, field, value, guarded, code
 
   if (op === 'scan' || op === 'look' || op === 'challenge') {
     const elements = controls();
-    if (op === 'challenge') return {challenge: elements.some(el =>
-      (editable(el) && (el.type === 'password' || state.challenges.has(el) || isCode(el))) ||
-      (codeFilled && textInput(el) && el.value && privateValue(el, el.value)))};
+    if (op === 'challenge') {
+      if (elements.some(el => editable(el) && (el.type === 'password' || state.challenges.has(el) || isCode(el)))) {
+        return {challenge: true};
+      }
+      const values = elements.filter(textInput).map(el => el.value);
+      return {challenge: passwords.some(password => values.some(value => value.includes(password))) ||
+        (codes.length > 0 && codeInBoxes(values, codes))};
+    }
     const fields = elements.slice(0, 60).map(el => {
       if (!state.keys.has(el)) state.keys.set(el, ++state.next);
       const kind = isButton(el) ? 'button' : el.type || el.localName;

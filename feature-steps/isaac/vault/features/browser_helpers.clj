@@ -17,6 +17,8 @@
 (defn embed! [origin target] (g/assoc-in! [:practice-sites origin :embed] target))
 (defn extra-cookie! [origin target] (g/assoc-in! [:practice-sites origin :extra-cookie] target))
 (defn pages! [origin] (g/assoc-in! [:practice-sites origin :pages] true))
+(defn one-page! [origin label value]
+  (g/assoc-in! [:practice-sites origin :onePage] {:boxes [{:label label :value value}]}))
 
 (defn work! [id {:keys [headers rows]}]
   (doseq [row rows

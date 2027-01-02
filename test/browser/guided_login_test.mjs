@@ -12,10 +12,16 @@ const HIDDEN = '(filled by the vault)';
 const site = (settings = {}) => ({username: USER, password: PASS, ...settings});
 
 async function signIn(t, settings, origins = []) {
-  const child = spawn(process.execPath, ['feature-steps/browser/practice.mjs'], {stdio: ['pipe', 'pipe', 'ignore']});
+  const child = spawn(process.execPath, ['feature-steps/browser/practice.mjs'], {stdio: ['pipe', 'pipe', 'pipe']});
   const lines = createInterface({input: child.stdout})[Symbol.asyncIterator]();
   const closed = new Promise(resolve => child.on('close', resolve));
-  t.after(async () => { child.stdin.end(); await closed; });
+  let stderr = '';
+  child.stderr.setEncoding('utf8').on('data', text => { stderr += text; });
+  t.after(async () => {
+    child.stdin.end();
+    await closed;
+    assert.ok(!settings['one-time-code'] || !stderr.includes(settings['one-time-code']), 'worker logs must omit the code');
+  });
   const ask = async (op, on, value) => {
     child.stdin.write(JSON.stringify({op, on, value}) + '\n');
     const {value: line} = await lines.next();
@@ -98,6 +104,60 @@ test('a code fragment written into a new same-origin frame stays private and blo
   assert.equal((await ask('finish')).error, 'not signed in');
   assert.equal(page.fields.find(f => f.label === 'Code fragment').value, HIDDEN);
 });
+
+async function onePageLogin(t, home) {
+  const ask = await signIn(t, site({'one-time-code': CODE, onePage: home}));
+  await fill(ask, 'Username', 'username', USER);
+  assert.equal((await ask('click', 'Next')).ok, true);
+  await fill(ask, 'Password', 'password', PASS);
+  assert.equal((await ask('click', 'Next')).ok, true);
+  await fill(ask, 'Code', 'one-time-code', CODE);
+  assert.equal((await ask('click', 'Verify')).ok, true);
+  return ask;
+}
+
+for (const [name, placement, value] of [
+  ['one matching digit', undefined, '1'],
+  ['two matching digits', undefined, '01'],
+  ['the username', undefined, USER],
+  ['an unrelated value in a shadow root', 'shadow', '7'],
+  ['a two-digit fragment in a same-origin frame', 'frame', '01'],
+]) {
+  test(`one-page handover permits ${name} without unmasking the box`, async t => {
+    const ask = await onePageLogin(t, {placement, boxes: [{label: 'Quantity', value}]});
+    const {page} = await ask('look');
+    assert.equal(page.fields.find(field => field.label === 'Quantity').value, HIDDEN);
+    const result = await ask('finish');
+    assert.equal(result.address, `${PIN}/sign-in`);
+    assert.ok(result.session.cookies.some(cookie => cookie.value === 'welcome-aboard'));
+  });
+}
+
+for (const [name, home] of [
+  ['the code in an ordinary text input', {boxes: [{label: 'Quantity', value: CODE}]}],
+  ['the spaced code in a read-only input', {boxes: [{label: 'Quantity', value: '678 901', readOnly: true}]}],
+  ['a dashed fragment in a shadow root', {placement: 'shadow', boxes: [{label: 'Quantity', value: '7-8-9'}]}],
+  ['a fragment in a same-origin frame', {placement: 'frame', boxes: [{label: 'Quantity', value: '890'}]}],
+  ['the code in six new neighboring boxes', {boxes: [...CODE].map((value, i) => ({label: `Entry ${i + 1}`, value}))}],
+  ['a password echoed in an ordinary text box', {boxes: [{label: 'Summary', value: PASS}]}],
+  ['an empty password box', {boxes: [{label: 'Password', value: '', type: 'password'}]}],
+  ['an empty recognizable code box', {boxes: [{label: 'Entry', value: '', autocomplete: 'one-time-code'}]}],
+  ['a code written by a timer after Verify', {delay: 350, boxes: [{label: 'Quantity', value: CODE}]}],
+]) {
+  test(`one-page handover refuses ${name}`, async t => {
+    const ask = await onePageLogin(t, home);
+    // Finish immediately, including when the page schedules a delayed render.
+    const result = await ask('finish');
+    assert.equal(result.error, 'not signed in');
+    assert.equal(result.session, undefined);
+    assert.ok(!JSON.stringify(result).includes(CODE));
+    const {page} = await ask('look');
+    assert.ok(!JSON.stringify(page).includes(CODE));
+    for (const {label, value} of home.boxes) {
+      if (value) assert.equal(page.fields.find(field => field.label === label).value, HIDDEN);
+    }
+  });
+}
 
 test('code digits spread over page text, headings and choice labels are blanked', async t => {
   const {ask, page} = await spreadCode(t, 'text');

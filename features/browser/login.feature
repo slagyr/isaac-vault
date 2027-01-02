@@ -72,7 +72,6 @@ Feature: Browser login — the agent reads the page, the vault types the secrets
       | finish |          |               |
     Then the collected session opens "https://helm.marigold.example/bridge" signed in as "cordelia"
 
-  @wip
   Scenario: a site that never leaves its page may show a filled box once signed in
     Given practice site "https://helm.marigold.example" signs in on one page and then shows "Quantity" holding "1"
     And the agent requested:
@@ -90,7 +89,6 @@ Feature: Browser login — the agent reads the page, the vault types the secrets
       | finish |          |               |
     Then the collected session opens "https://helm.marigold.example/bridge" signed in as "cordelia"
 
-  @wip
   Scenario: a box that still holds the code means the sign-in is not finished
     Given practice site "https://helm.marigold.example" signs in on one page and then shows "Quantity" holding "424242"
     And the agent requested:
