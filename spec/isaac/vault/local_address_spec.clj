@@ -451,6 +451,21 @@
       (should= {:event :call/streamed :time "2027-01-01T12:00:00Z" :pass "runner" :site "fruit" :method "POST"
                 :path "/fruit" :code 200 :bytes 5 :outcome :used} audit)
       (should= (:seq (store/audit-head (:conn @service))) (:seq (last @@witnessed)))))
+  (it "does not show approval-needed calls as uses but does show a failed sent call"
+    (should-contain "403" (request! @listener "/fruit/fruit" (authorized-headers)))
+    (let [conn (:conn @service)
+          html #(last (page/response @service ORIGIN "GET" "/activity" ["approve.example"] []))
+          stream-events #(filter (fn [row] (= :call/streamed (:event row))) (store/audit-events conn))]
+      (should (await! #(seq (stream-events))))
+      (should-contain "Nothing has happened in the last seven days" (html))
+      (approve! @service @credential "req-1")
+      (reset! @response [503 {} "try again"])
+      (should-contain "503" (request! @listener "/fruit/fruit" (authorized-headers)))
+      (should (await! #(= 2 (count (stream-events)))))
+      (should= [:refused :failed] (mapv :outcome (stream-events)))
+      (should-contain "<b>Failed</b> fruit" (html))
+      (should-not-contain "503" (html))))
+
   (it "opens a new connection when the server retires a warm one"
     (approve! @service @credential)
     (should-contain "200" (request! @listener "/fruit/fruit" (authorized-headers)))

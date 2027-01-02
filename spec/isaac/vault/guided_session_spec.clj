@@ -1,5 +1,6 @@
 (ns isaac.vault.guided-session-spec
-  (:require [isaac.vault.api :as api]
+  (:require [isaac.vault.activity :as activity]
+            [isaac.vault.api :as api]
             [isaac.vault.broker :as broker]
             [isaac.vault.client.module :as client]
             [isaac.vault.daemon :as daemon]
@@ -8,7 +9,7 @@
             [speclj.core :refer :all])
   (:import (java.nio.file Files)
            (java.nio.file.attribute FileAttribute PosixFilePermissions)
-           (java.time Instant)))
+           (java.time Instant ZoneOffset)))
 
 (def PIN "https://orchard.example")
 (def STATE {"cookies" [{"name" "orchard" "value" "fruit-session-marker"}] "origins" []})
@@ -57,7 +58,8 @@
     (reset! @answer {"ok" true "label" "Device name"})
     (should= {"ok" true} (operate! @service "type" {:on 2 :with "my-keyboard-text"}))
     (let [events (filter #(= "sign-in" (namespace (:event %))) (store/audit-events (:conn @service)))]
-      (should= [{:event :sign-in/look :id "req-1" :sign-in "s-1" :site "orchard" :time "2026-12-29T12:00:00Z"}
+      (should= [{:event :sign-in/opened :id "req-1" :action "login" :site "orchard" :time "2026-12-29T12:00:00Z"}
+                {:event :sign-in/look :id "req-1" :sign-in "s-1" :site "orchard" :time "2026-12-29T12:00:00Z"}
                 {:event :sign-in/type :id "req-1" :sign-in "s-1" :site "orchard" :field "Device name"
                  :time "2026-12-29T12:00:00Z"}]
                events)))
@@ -71,6 +73,17 @@
     (should= {"session" STATE "address" ADDRESS} (operate! @service "finish"))
     (should= [{:origin PIN}] @@closed)
     (should= {:error "unknown session"} (operate! @service "look")))
+
+  (it "shows a guided sign-in only after a successful handover"
+    (let [lines #(mapv :what (mapcat second (:days (activity/recent (:conn @service) @@clock ZoneOffset/UTC))))]
+      (broker/approve-terminal! @service "req-1" (constantly true))
+      (should= ["Approved"] (lines))
+      (reset! @answer {"error" "not signed in"})
+      (operate! @service "finish")
+      (should= ["Approved"] (lines))
+      (reset! @answer {"session" STATE "address" ADDRESS})
+      (operate! @service "finish")
+      (should= ["Signed in" "Approved"] (lines))))
 
   (it "reports a finished sign-in without its handle through the status tool"
     (broker/approve-terminal! @service "req-1" (constantly true))

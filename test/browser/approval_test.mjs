@@ -160,7 +160,7 @@ test('Chromium enrolls a virtual passkey, approves with it, and denies a separat
 
     await page.goto(origin);
     assert.equal(await page.title(), 'Waiting · Marigold vault');
-    assert.deepEqual(await page.getByRole('navigation').getByRole('link').allTextContents(), ['5Waiting', 'Approved']);
+    assert.deepEqual(await page.getByRole('navigation').getByRole('link').allTextContents(), ['5Waiting', 'Approved', 'Activity']);
     await capture(page, 'chromium', 'waiting');
     await page.clock.install();
     await page.getByRole('link', {name: /garden-log/}).click();

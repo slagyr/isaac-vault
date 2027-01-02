@@ -245,8 +245,10 @@
 
 (defn- finish! [{:keys [requests] :as broker} {:keys [id] :as row} {:keys [reason] :as result}]
   (transaction! broker
-    #(store/audit! % (if reason (assoc (action-event row :action/failed) :reason reason)
-                         (action-event row :action/executed))))
+    #(store/audit! % (cond
+                     reason (assoc (action-event row :action/failed) :reason reason)
+                     (:guided-state row) (action-event row :sign-in/opened)
+                     :else (action-event row :action/executed))))
   (swap! requests assoc id (merge (dissoc row :secret-tickets) (dissoc result :reason))))
 
 (defn- complete! [{:keys [lock requests executor issue-handle! sessions] :as broker}
@@ -305,7 +307,9 @@
                   (fn [{:keys [id params]} op label]
                     (transaction! broker
                       #(store/audit! % (cond-> {:event (keyword "sign-in" op) :id id :site (:site params) :sign-in handle}
-                                         label (assoc :field label)))))))
+                                         label (assoc :field label)))))
+                  (fn [row]
+                    (transaction! broker #(store/audit! % (action-event row :action/executed))))))
 
 (defn- throttle! [broker intent error reason]
   (transaction! broker #(store/audit! % {:event :request/throttled :reason reason

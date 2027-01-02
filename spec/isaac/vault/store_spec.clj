@@ -49,6 +49,17 @@
       (should= ["latest" "first" "second"]
                (mapv :id (reduce conj [] (sut/audit-window conn 100 300))))))
 
+  (it "paginates through timestamp ties without decoding older rows or a second batch after early termination"
+    (with-open [conn (sut/open! ":memory:")]
+      (sut/transaction! conn nil #(Instant/ofEpochMilli 10) #(sut/audit! % {:event :old}))
+      (sut/transaction! conn nil #(Instant/ofEpochMilli 100)
+        (fn [tx] (doseq [id (range 130)] (sut/audit! tx {:event :new :id id}))))
+      ;; Invalid bodies outside the range must not be read; the second page must
+      ;; also remain untouched when the caller has already stopped reducing.
+      (sut/execute! conn ["UPDATE audit SET body = '{' WHERE seq IN (1, 2)"])
+      (should= (range 129 0 -1) (map :id (into [] (take 129) (sut/audit-window conn 100 101))))
+      (should= [129] (mapv :id (into [] (take 1) (sut/audit-window conn 100 101))))))
+
   (it "reports the first edited entry rather than a subsequent link"
     (with-open [conn (sut/open! ":memory:")]
       (sut/transaction! conn #(sut/audit! % {:event :test/created}))
