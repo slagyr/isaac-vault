@@ -46,7 +46,6 @@ Feature: Local address — a program streams through the vault without the key
     And practice API "https://model.marigold.example" received 0 calls
 
   # isaac-yli7
-  @wip
   Scenario: the person asked sees which program wants in
     When a program sends "POST" "/model/v1/chat" with pass "teaspoon"
     And the client opens the list of waiting requests

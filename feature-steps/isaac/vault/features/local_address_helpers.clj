@@ -3,7 +3,7 @@
             [isaac.vault.integrity :as integrity])
   (:import (java.io InputStream IOException)
            (java.net URI)
-           (java.net.http HttpClient HttpClient$Version HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers)
+           (java.net.http HttpClient HttpRequest HttpRequest$BodyPublishers HttpResponse$BodyHandlers)
            (java.nio.charset StandardCharsets)
            (java.time Duration)
            (java.util HexFormat)
@@ -19,13 +19,16 @@
 
 (defn send! [method target pass]
   (let [port (get-in (g/get :daemon) [:local-listener :port])
-        client (-> (HttpClient/newBuilder) (.version HttpClient$Version/HTTP_1_1) .build)
+        client (HttpClient/newHttpClient)
+        _ (g/assoc! :local-client client)
         request (-> (HttpRequest/newBuilder (URI. (str "http://127.0.0.1:" port target)))
                     (.timeout (Duration/ofSeconds 5)) (.header "Authorization" (str "Bearer " pass))
                     (.method method (HttpRequest$BodyPublishers/noBody)) .build)]
-    (g/assoc! :local-client client :local-response (.sendAsync client request (HttpResponse$BodyHandlers/ofInputStream)))))
+    ;; Wait only for the response head, so a pending approval exists before the next step opens the list.
+    (g/assoc! :local-response (-> (.sendAsync client request (HttpResponse$BodyHandlers/ofInputStream))
+                                  (.get 5 TimeUnit/SECONDS)))))
 
-(defn- response! [] (.get (g/get :local-response) 5 TimeUnit/SECONDS))
+(defn- response! [] (g/get :local-response))
 
 (defn- bounded! [read!]
   (let [task (FutureTask. ^Callable read!)]

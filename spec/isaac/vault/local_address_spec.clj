@@ -1,5 +1,6 @@
 (ns isaac.vault.local-address-spec
-  (:require [isaac.vault.api :as api]
+  (:require [clojure.string :as str]
+            [isaac.vault.api :as api]
             [isaac.vault.authenticator :as auth]
             [isaac.vault.broker :as broker]
             [isaac.vault.https-fixture :as https]
@@ -7,13 +8,16 @@
             [isaac.vault.json :as json]
             [isaac.vault.local-address :as sut]
             [isaac.vault.local-wire :as wire]
+            [isaac.vault.page :as page]
             [isaac.vault.store :as store]
             [isaac.vault.stream-http :as http]
             [speclj.core :refer :all])
-  (:import (java.io BufferedInputStream Closeable EOFException IOException)
-           (java.net Socket)
-           (java.time Instant)
+  (:import (java.io BufferedInputStream Closeable EOFException IOException InputStream)
+           (java.net Socket URI)
+           (java.net.http HttpClient HttpClient$Version HttpRequest HttpRequest$BodyPublishers
+                          HttpResponse HttpResponse$BodyHandlers)
            (java.nio.charset StandardCharsets)
+           (java.time Duration Instant)
            (java.util HexFormat)
            (java.util.concurrent CountDownLatch Semaphore TimeUnit)))
 
@@ -63,11 +67,20 @@
     (deliver reached true)
     (deref release 5000 nil)))
 
-(defn approve! [service credential]
-  (let [id (:id (broker/request! service "call" {:site "fruit"}))
-        challenge (get-in (json/read-json (broker/challenge-options service id)) ["publicKey" "challenge"])]
-    (should= "approved" (broker/approve! service id (auth/assertion credential challenge ORIGIN)))
-    id))
+(defn- java-call! [^HttpClient client listener target publisher]
+  (let [request (-> (HttpRequest/newBuilder (URI. (str "http://127.0.0.1:" (:port listener) "/fruit/fruit" target)))
+                    (.timeout (Duration/ofSeconds 5))
+                    (.header "Authorization" (str "Bearer " PASS))
+                    (.POST publisher)
+                    .build)]
+    (.sendAsync client request (HttpResponse$BodyHandlers/ofInputStream))))
+
+(defn approve!
+  ([service credential] (approve! service credential (:id (broker/request! service "call" {:site "fruit"}))))
+  ([service credential id]
+   (let [challenge (get-in (json/read-json (broker/challenge-options service id)) ["publicKey" "challenge"])]
+     (should= "approved" (broker/approve! service id (auth/assertion credential challenge ORIGIN)))
+     id)))
 
 (describe "The vault local address"
   (with recorded (atom []))
@@ -103,9 +116,9 @@
 
   (it "uses the existing approval and strips the pass and cookies"
     (should-contain "{\"error\":\"approval needed\",\"id\":\"req-1\"}"
-                    (request! @listener "/fruit/fruit" (str "Authorization: Bearer " PASS "\r\n")))
+                    (request! @listener "/fruit/fruit" (authorized-headers)))
     (should= [] @@recorded)
-    (approve! @service @credential)
+    (approve! @service @credential "req-1")
     (let [reply (request! @listener "/fruit/fruit?pick=yes"
                           (str "X-Api-Key: " PASS "\r\nCookie: private=2\r\nX-Flavor: tart\r\n"
                                "Content-Type: text/plain\r\nAccept: text/plain\r\nContent-Length: 4\r\n") "body")
@@ -121,6 +134,98 @@
       (should-not-contain "private=2" (pr-str headers))
       (should= "/fruit?pick=yes" target)
       (should= "body" body)))
+
+  (it "answers a default Java client in HTTP/1.1 before and after approval"
+    (let [reached (promise) release (promise)]
+      (reset! @response #(hold-response! % reached release))
+      (with-open [client (HttpClient/newHttpClient)]
+        (try
+          (let [send! #(-> (java-call! client @listener "" (HttpRequest$BodyPublishers/noBody)) (.get 5 TimeUnit/SECONDS))
+                ^HttpResponse refused (send!)]
+            (with-open [in (.body refused)]
+              (should= 403 (.statusCode refused))
+              (should= HttpClient$Version/HTTP_1_1 (.version refused))
+              (should= {"error" "approval needed" "id" "req-1"} (json/read-json (slurp in))))
+            (should= [] @@recorded)
+            (approve! @service @credential "req-1")
+            (let [^HttpResponse allowed (send!)]
+              (with-open [^InputStream in (.body allowed)]
+                (should= 200 (.statusCode allowed))
+                (should= HttpClient$Version/HTTP_1_1 (.version allowed))
+                (should= "begin!" (String. (.readNBytes in 6) StandardCharsets/UTF_8))
+                (deliver release true)
+                (should= -1 (.read in)))))
+          (finally (deliver release true) (.shutdownNow client))))))
+
+  (it "streams three concurrent Java calls with uploads larger than 2 MiB"
+    (approve! @service @credential)
+    (let [upload (.repeat "plum" (* 768 1024))
+          release (promise)]
+      (reset! @response (fn [exchange]
+                          (.sendResponseHeaders exchange 200 0)
+                          (let [out (.getResponseBody exchange)]
+                            (.write out (integrity/utf8 "begin!"))
+                            (.flush out)
+                            (when (deref release 5000 nil)
+                              (.write out (integrity/utf8 " done"))))))
+      (with-open [client (HttpClient/newHttpClient)]
+        (try
+          (let [calls (mapv #(java-call! client @listener (str "?call=" %) (HttpRequest$BodyPublishers/ofString upload))
+                            (range 3))
+                responses (mapv #(.get % 5 TimeUnit/SECONDS) calls)
+                streams (mapv #(.body ^HttpResponse %) responses)]
+            (try
+              (should= [200 200 200] (mapv #(.statusCode ^HttpResponse %) responses))
+              (should= (repeat 3 HttpClient$Version/HTTP_1_1) (map #(.version ^HttpResponse %) responses))
+              (doseq [^InputStream in streams]
+                (should= "begin!" (String. (.readNBytes in 6) StandardCharsets/UTF_8)))
+              (deliver release true)
+              (should= [" done" " done" " done"] (mapv slurp streams))
+              (finally (doseq [^InputStream in streams] (.close in))))
+            (should= #{"/fruit?call=0" "/fruit?call=1" "/fruit?call=2"} (set (map :target @@recorded)))
+            (should= [true true true] (mapv #(= upload (:body %)) @@recorded)))
+          (finally (deliver release true) (.shutdownNow client))))))
+
+  (it "ignores a single mixed-case h2c offer and does not forward its negotiation headers"
+    (let [settings (update-in @options [:policy ["call" "fruit"] :forward-headers] conj "HTTP2-Settings")]
+      (with-open [service (broker/open! settings) local (sut/start! service {:port 0 :passes PASSES})]
+        (approve! service @credential)
+        (doseq [connection ["Connection: Upgrade\r\n" ""]]
+          (let [reply (request! local "/fruit/fruit"
+                                (str (authorized-headers) connection "Upgrade: H2c\r\n"
+                                     "HTTP2-Settings: offered\r\nX-Flavor: tart\r\n"))
+                {:keys [headers]} (last @@recorded)]
+            (should-contain "HTTP/1.1 200 " reply)
+            (should= ["tart"] (get headers "X-flavor"))
+            ;; The upstream HTTP client can generate its own keep-alive header, not the caller's Upgrade.
+            (let [fields (mapv str/lower-case (get headers "Connection"))]
+              (should (contains? #{[] ["keep-alive"]} fields)))
+            (should-not (contains? headers "Upgrade"))
+            (should-not (contains? headers "Http2-settings")))))))
+
+  (it "shows the configured pass name, not the crew name sent by the local caller"
+    (let [reply (request! @listener "/fruit/fruit" (str (authorized-headers) "Crew: pretender\r\n"))
+          id (get (json/read-json (last (str/split reply #"\r\n\r\n" 2))) "id")
+          html (last (page/response @service ORIGIN "GET" (str "/approval/" id) ["approve.example"] []))]
+      (should-contain "HTTP/1.1 403 " reply)
+      (should-contain "<dt>Asked by</dt><dd>runner</dd>" html)
+      (should-not-contain "pretender" html)
+      (should-not-contain PASS html)))
+
+  (it "keeps a crew's pending request separate without making the approval pass-specific"
+    (let [params {:site "fruit" :crew "pickers"}
+          crew (broker/request! @service "call" params)]
+      (should= {:id "req-1" :status "pending"} crew)
+      (dotimes [_ 2]
+        (should-contain "{\"error\":\"approval needed\",\"id\":\"req-2\"}"
+                        (request! @listener "/fruit/fruit" (authorized-headers))))
+      (let [html (last (page/response @service ORIGIN "GET" "/" ["approve.example"] []))]
+        (should-contain "pickers asked just now" html)
+        (should-contain "as reported by Isaac" html)
+        (should-contain "runner asked just now" html))
+      (should= crew (broker/request! @service "call" params))
+      (approve! @service @credential "req-2")
+      (should= 200 (:code (broker/call! @service "fruit" {:method "POST" :path "/fruit"})))))
 
   (it "rejects a nominated credential header and does not forward other nominated hop-by-hop fields"
     (approve! @service @credential)
@@ -192,11 +297,14 @@
   (it "refuses ambiguous targets, framing and requests over the limit before reading or forwarding a body"
     (doseq [target ["/fruit//fruit" "/fruit/fruit?line=%0A" "/fruit/%2e%2e/fruit"]]
       (should-contain "403" (request! @listener target (authorized-headers))))
-    (doseq [headers ["Expect: 100-continue\r\n" "Upgrade: websocket\r\n" "Connection: upgrade\r\n"
-                     "Content-Length: 0\r\nContent-Length: 0\r\n"
-                     "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n"
+    (doseq [headers ["Upgrade: websocket\r\n" "Connection: upgrade\r\n"
+                     "Upgrade: h2c, websocket\r\n" "Upgrade: h2c\r\nuPgRaDe: h2c\r\n"
                      "Transfer-Encoding: gzip, chunked\r\n" "Content-Encoding: gzip\r\n"]]
-      (should-contain "400" (request! @listener "/fruit/fruit" (str (authorized-headers) headers))))
+      (should-contain "HTTP/1.1 400 " (request! @listener "/fruit/fruit" (str (authorized-headers) headers))))
+    (doseq [offer ["" "Connection: Upgrade\r\nUpgrade: h2c\r\n"]
+            framing ["Expect: 100-continue\r\n" "Content-Length: 0\r\nContent-Length: 0\r\n"
+                     "Content-Length: 0\r\nTransfer-Encoding: chunked\r\n"]]
+      (should-contain "HTTP/1.1 400 " (request! @listener "/fruit/fruit" (str (authorized-headers) offer framing))))
     (should-contain "413" (request! @listener "/fruit/fruit" (str (authorized-headers) "Content-Length: 33554433\r\n")))
     (should-contain "413" (request! @listener "/fruit/fruit" (str (authorized-headers) "Transfer-Encoding: chunked\r\n")
                                     "2000001\r\n"))
