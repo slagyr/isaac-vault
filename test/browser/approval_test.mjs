@@ -160,7 +160,7 @@ test('Chromium enrolls a virtual passkey, approves with it, and denies a separat
 
     await page.goto(origin);
     assert.equal(await page.title(), 'Waiting · Marigold vault');
-    assert.deepEqual(await page.getByRole('navigation').getByRole('link').allTextContents(), ['5Waiting', 'Approved']);
+    assert.deepEqual(await page.getByRole('navigation').getByRole('link').allTextContents(), ['5Waiting', 'Approved', 'Activity']);
     await capture(page, 'chromium', 'waiting');
     await page.clock.install();
     await page.getByRole('link', {name: /garden-log/}).click();
@@ -275,5 +275,12 @@ test('WebKit shows the live approval and ends it after keyboard confirmation', a
     await statusIs(page, 'Approval ended. No agent can use anything.');
     await page.reload();
     await page.getByText('No agent can use anything', {exact: true}).waitFor();
+    const tabs = page.getByRole('navigation', {name: 'Vault'});
+    assert.equal(await tabs.getByRole('link', {name: 'Devices'}).count(), 0);
+    await tabs.getByRole('link', {name: 'Activity', exact: true}).click({timeout: ACTION_TIMEOUT});
+    assert.equal(new URL(page.url()).pathname, '/activity');
+    assert.equal(await tabs.getByRole('link', {name: 'Activity', exact: true}).getAttribute('aria-current'), 'page');
+    await page.locator('main').getByText('Ended', {exact: true}).waitFor();
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
   });
 });

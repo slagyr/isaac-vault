@@ -88,7 +88,7 @@
                verifier)))
          :verified-grants verified-grants))
 
-(defn- transaction! [{:keys [conn witness!]} f] (store/transaction! conn witness! f))
+(defn- transaction! [{:keys [conn witness! clock]} f] (store/transaction! conn witness! clock f))
 
 (defn- now-ms [broker] (.toEpochMilli ^Instant ((:clock broker))))
 
@@ -245,8 +245,10 @@
 
 (defn- finish! [{:keys [requests] :as broker} {:keys [id] :as row} {:keys [reason] :as result}]
   (transaction! broker
-    #(store/audit! % (if reason (assoc (action-event row :action/failed) :reason reason)
-                         (action-event row :action/executed))))
+    #(store/audit! % (cond
+                     reason (assoc (action-event row :action/failed) :reason reason)
+                     (:guided-state row) (action-event row :sign-in/opened)
+                     :else (action-event row :action/executed))))
   (swap! requests assoc id (merge (dissoc row :secret-tickets) (dissoc result :reason))))
 
 (defn- complete! [{:keys [lock requests executor issue-handle! sessions] :as broker}
@@ -305,7 +307,9 @@
                   (fn [{:keys [id params]} op label]
                     (transaction! broker
                       #(store/audit! % (cond-> {:event (keyword "sign-in" op) :id id :site (:site params) :sign-in handle}
-                                         label (assoc :field label)))))))
+                                         label (assoc :field label)))))
+                  (fn [row]
+                    (transaction! broker #(store/audit! % (action-event row :action/executed))))))
 
 (defn- throttle! [broker intent error reason]
   (transaction! broker #(store/audit! % {:event :request/throttled :reason reason
@@ -514,9 +518,9 @@
           ref (get-in before [stop! :alias])]
       (when (and ref (some #{ref} (cache/aliases secret-cache))) (refresh-retention! broker ref)))))
 
-(defn audit-stream! [broker {:keys [site method path code bytes pass]} redact]
+(defn audit-stream! [broker {:keys [site method path code bytes pass outcome]} redact]
   (try
-    (transaction! broker #(store/audit! % {:event :call/streamed :time (str ((:clock broker)))
+    (transaction! broker #(store/audit! % {:event :call/streamed :outcome outcome
                                            :site (redact site) :method (redact method) :path (redact path)
                                            :code code :bytes bytes :pass (redact pass)}))
     (catch Exception _ (.println System/err (json/write-json {:event "call/audit-failed"})))))
@@ -646,19 +650,19 @@
   (revoke! broker
            #(if (some (fn [approval] (= id (:id approval)))
                       (terminal-approvals @requests (now-ms broker) (live-uses (managed-uses broker) :terminal-id)))
-              (do (transaction! broker (fn [tx] (store/audit! tx {:event :grant/revoked :id id})))
+              (do (transaction! broker (fn [tx] (store/audit! tx (action-event (get @requests id) :grant/revoked))))
                   (swap! requests update id (fn [row] (assoc (dissoc row :terminal-call) :terminal-ended? true)))
                   true)
               (transaction! broker (fn [tx] (grants/revoke! tx mac-key id))))))
 
-(defn revoke-key! [{:keys [conn witness! enrollment verifier] :as broker} id]
+(defn revoke-key! [{:keys [conn witness! clock enrollment verifier] :as broker} id]
   (revoke! broker
            #(if enrollment
-              (enrollment/revoke! conn witness! id)
+              (enrollment/revoke! conn witness! clock id)
               (let [matches (filter (fn [{:keys [label] credential-id :id}] (or (= label id) (= credential-id id)))
                                     (vals (:entries verifier)))]
                 (when (= 1 (count matches))
                   (transaction! broker (fn [tx]
                                          (when (store/revoke-configured-key! tx (first matches))
-                                           (store/audit! tx {:event :key/revoked})
+                                           (store/audit! tx {:event :key/revoked :key (:label (first matches))})
                                            true))))))))

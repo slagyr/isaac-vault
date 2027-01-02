@@ -1,6 +1,8 @@
 (ns isaac.vault.store-spec
-  (:require [isaac.vault.store :as sut]
-            [speclj.core :refer :all]))
+  (:require [isaac.vault.integrity :as integrity]
+            [isaac.vault.store :as sut]
+            [speclj.core :refer :all])
+  (:import (java.time Instant)))
 
 (describe "Broker storage"
   (it "rolls back an audit append when a transaction fails"
@@ -18,6 +20,55 @@
         (should= {:ok true} (sut/verify-audit conn head))
         (sut/execute! conn ["DELETE FROM audit"])
         (should= {:ok false :entry 1} (sut/verify-audit conn head)))))
+
+  (it "indexes time without editing any existing entries or invalidating their witnessed digests"
+    (let [path (java.io.File/createTempFile "vault-old-audit-" ".db")
+          old-body "{:event :request/denied}"
+          stream-body "{:event :call/streamed, :site \"orchard\", :code 200, :time \"2027-01-01T10:00:00Z\"}"
+          first-digest (integrity/hash-edn ["audit/v1" 1 nil old-body])
+          stream-digest (integrity/hash-edn ["audit/v1" 2 first-digest stream-body])
+          stamp (Instant/parse "2027-01-01T11:00:00Z")]
+      (try
+        (with-open [legacy (java.sql.DriverManager/getConnection (str "jdbc:sqlite:" path))]
+          (sut/execute! legacy ["CREATE TABLE audit (seq INTEGER PRIMARY KEY, body TEXT NOT NULL, digest TEXT NOT NULL)"])
+          (sut/execute! legacy ["INSERT INTO audit VALUES (1,?,?), (2,?,?)" old-body first-digest stream-body stream-digest]))
+        (with-open [conn (sut/open! (str path))]
+          (sut/transaction! conn nil (constantly stamp) #(sut/audit! % {:event :request/approved :time "not from the clock"}))
+          (should= [old-body stream-body] (mapv :body (sut/query conn ["SELECT body FROM audit ORDER BY seq LIMIT 2"])))
+          (should= {:ok true} (sut/verify-audit conn {:seq 2 :digest stream-digest}))
+          (should= ["2027-01-01T11:00:00Z" "2027-01-01T10:00:00Z"]
+                   (mapv :time (reduce conj [] (sut/audit-window conn 0 Long/MAX_VALUE)))))
+        (with-open [conn (sut/open! (str path))]
+          (should= 2 (count (reduce conj [] (sut/audit-window conn 0 Long/MAX_VALUE)))))
+        (finally (.delete path)))))
+
+  (it "reads only the time window in reverse timestamp order even when the clock went back"
+    (with-open [conn (sut/open! ":memory:")]
+      (doseq [[millis id] [[250 "first"] [50 "old"] [150 "second"] [250 "latest"] [300 "future"]]]
+        (sut/transaction! conn nil #(Instant/ofEpochMilli millis) #(sut/audit! % {:event :test/created :id id})))
+      (should= ["latest" "first" "second"]
+               (mapv :id (reduce conj [] (sut/audit-window conn 100 300))))))
+
+  (it "takes the activity snapshot head under the writer's connection lock"
+    (with-open [conn (sut/open! ":memory:")]
+      (let [head-locked? (volatile! false)
+            head sut/audit-head]
+        (with-redefs [sut/audit-head (fn [db]
+                                      (vreset! head-locked? (Thread/holdsLock db))
+                                      (head db))]
+          (should= [] (into [] (sut/audit-window conn 0 100))))
+        (should @head-locked?))))
+
+  (it "paginates through timestamp ties without decoding older rows or a second batch after early termination"
+    (with-open [conn (sut/open! ":memory:")]
+      (sut/transaction! conn nil #(Instant/ofEpochMilli 10) #(sut/audit! % {:event :old}))
+      (sut/transaction! conn nil #(Instant/ofEpochMilli 100)
+        (fn [tx] (doseq [id (range 130)] (sut/audit! tx {:event :new :id id}))))
+      ;; Invalid bodies outside the range must not be read; the second page must
+      ;; also remain untouched when the caller has already stopped reducing.
+      (sut/execute! conn ["UPDATE audit SET body = '{' WHERE seq IN (1, 2)"])
+      (should= (range 129 0 -1) (map :id (into [] (take 129) (sut/audit-window conn 100 101))))
+      (should= [129] (mapv :id (into [] (take 1) (sut/audit-window conn 100 101))))))
 
   (it "reports the first edited entry rather than a subsequent link"
     (with-open [conn (sut/open! ":memory:")]

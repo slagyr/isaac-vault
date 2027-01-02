@@ -89,7 +89,7 @@
 
       :else (dissoc reply "address"))))
 
-(defn guide! [{:keys [entries executor] :as sessions} id {:keys [op] :as command} clock authorize? read-field! audit!]
+(defn guide! [{:keys [entries executor] :as sessions} id {:keys [op] :as command} clock authorize? read-field! audit! completed!]
   (if-let [{:keys [context request expires operation-lock looked? guided?]} (get @entries id)]
     (locking operation-lock
       (let [remaining #(- expires (.toEpochMilli ^Instant (clock)))
@@ -113,7 +113,9 @@
                   (cond
                     (not (pos? (remaining))) (do (drop! sessions id :expired) UNKNOWN)
                     (not (authorized?)) (do (drop! sessions id :closed) UNKNOWN)
-                    (get reply "session") (if (drop! sessions id :finished) reply UNKNOWN)
+                    (get reply "session") (if (drop! sessions id :finished)
+                                            (do (completed! request) reply)
+                                            UNKNOWN)
                     (or (get raw "closed") (get raw "session")) (do (drop! sessions id :closed) reply)
                     :else reply))))
             (catch Exception _

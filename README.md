@@ -506,7 +506,10 @@ using real credentials. See [the threat model](THREAT_MODEL.md) for residuals.
   `POST /approve/{id}` with the browser's assertion JSON, and `POST /deny/{id}`.
   `GET /` and `GET /approval/{id}` serve the waiting list and a pending request
   at the configured approval origin, with the same no-store and frame-blocking
-  headers. Expired or resolved requests no longer have an approval page.
+  headers. `GET /activity` uses the same guard and shows the last seven local
+  calendar days of activity, with repeated uses grouped and at most 200 lines.
+  Activity shows site, action and device labels, never request or response details.
+  Older audit entries that have no timestamp do not appear.
   With setup enrollment enabled, `GET /enroll` serves the passkey enrollment
   page and `POST /register/options` / `POST /register` require the one-time
   code from setup or `add-key`. Only the peer-checked root admin socket
@@ -514,7 +517,8 @@ using real credentials. See [the threat model](THREAT_MODEL.md) for residuals.
   operations. Approval and execution are separate:
   an accepted assertion can still produce a failed agent action.
 * **Audit:** collect daemon stdout in an independent append-only sink. Each
-  committed event emits a JSON checkpoint with `seq` and `digest`. A
+  committed event emits a JSON checkpoint with `seq` and `digest`. New events
+  carry a broker-clock timestamp. A
   `:sign-in/look`, `:sign-in/click`, `:sign-in/type`, `:sign-in/fill` and
   `:sign-in/finish` record the session, request and site, with a scrubbed
   resolved field label where applicable. Look is recorded only once per

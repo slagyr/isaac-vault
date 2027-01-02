@@ -4,7 +4,6 @@
             [isaac.vault.daemon :as sut]
             [isaac.vault.integrity :as integrity]
             [isaac.vault.json :as json]
-            [isaac.vault.enrollment :as enrollment]
             [isaac.vault.store :as store]
             [isaac.vault.terminal :as terminal]
             [speclj.core :refer :all])
@@ -116,6 +115,7 @@
     (it "enrolls on a separate bootstrap endpoint and refuses the key immediately after revocation"
     (let [code "fixture-enrollment" phone (auth/create "stella")]
       (with-daemon {:enrollment {:code-hash (integrity/hash-edn code) :expires Long/MAX_VALUE}
+                    :clock #(Instant/parse "2027-01-01T12:00:00Z")
                     :policy {["login" "orchard"] {:tier :per-use :ref "fruit" :pin "https://orchard.example"}}}
         (fn [{:keys [broker client-address]} socket]
           (with-open [client (HttpClient/newHttpClient)]
@@ -140,7 +140,16 @@
                       [_ options] (send! (str "/challenge/" id) nil nil)
                       assertion (auth/assertion phone (get-in options ["publicKey" "challenge"]) ORIGIN)]
                   (should= 1 (count (get-in options ["publicKey" "allowCredentials"])))
-                  (should (enrollment/revoke! (:conn broker) "stella"))
+                  (should (broker/revoke-key! broker (get-in phone [:registration :id])))
+                  (let [[_ _ html] (sut/client-response broker ORIGIN "GET" "/activity" {"Host" ["approval.example:8443"]}
+                                                         (constantly nil))]
+                    (should-contain "Device added" html)
+                    (should-contain "Device removed" html)
+                    (should= 2 (count (re-seq #">stella<" html)))
+                    (should-not-contain (get-in phone [:registration :id]) html)
+                    (should= ["2027-01-01T12:00:00Z" "2027-01-01T12:00:00Z"]
+                             (mapv :time (filter #(#{:key/registered :key/revoked} (:event %))
+                                                (store/audit-events (:conn broker))))))
                   (should= [403 {"status" "refused"}]
                            (send! (str "/approve/" id) ORIGIN (json/read-json assertion)))))))))))
   )
@@ -165,7 +174,7 @@
 
 (describe "Approval POST origin refusals"
   (it "rejects bad origins before reading the body and audits only safe fields"
-    (with-daemon {}
+    (with-daemon {:clock #(Instant/parse "2026-12-30T12:00:00Z")}
       (fn [{:keys [broker]} _]
         (doseq [[route origins] [["/approve/req-1" ["null"]]
                                  ["/deny/req-2" [ORIGIN "https://unexpected.example"]]]]
@@ -173,8 +182,10 @@
                                                       #(throw (AssertionError. "unexpected body read")))]
             (should= 403 status)
             (should= {"status" "refused"} (json/read-json body))))
-        (should= [{:event :request/refused :id "req-1" :operation "approve" :reason "bad-http-origin"}
-                  {:event :request/refused :id "req-2" :operation "deny" :reason "bad-http-origin"}]
+        (should= [{:event :request/refused :id "req-1" :operation "approve" :reason "bad-http-origin"
+                   :time "2026-12-30T12:00:00Z"}
+                  {:event :request/refused :id "req-2" :operation "deny" :reason "bad-http-origin"
+                   :time "2026-12-30T12:00:00Z"}]
                  (store/audit-events (:conn broker))))))
 
   (it "samples origin refusals once per operation per minute across request IDs"

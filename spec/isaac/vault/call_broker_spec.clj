@@ -138,7 +138,8 @@
           (swap! @clock #(.plusSeconds % 3))
           (should= {:error "rate limited"} (invoke! broker {:site "garden"}))
           (should= ["sample-credential"] @hits)
-          (should= {:event :call/answered :site "orchard" :method "PATCH" :path "/v1/tasks" :code 204}
+          (should= {:event :call/answered :site "orchard" :method "PATCH" :path "/v1/tasks" :code 204
+                    :time "2026-12-31T12:00:00Z"}
                    (first (filter #(= :call/answered (:event %)) (store/audit-events (:conn broker)))))
           (let [audit (pr-str (store/audit-events (:conn broker)))]
             (doseq [value ["sample-credential" "never-audit-query" "never-audit-body"]]

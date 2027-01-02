@@ -10,6 +10,7 @@
                                      RelyingPartyIdentity UserIdentity UserVerificationRequirement)
            (java.net URI)
            (java.security MessageDigest)
+           (java.time Instant)
            (java.util Optional Set)))
 
 (def LIFETIME_MS 300000)
@@ -96,7 +97,7 @@
     (let [{:keys [options options-expires]} @ceremony]
       (if (and options (< (clock) options-expires) (authorized? enrollment code)
                (when-let [{:keys [registration count]} (verified-key rp options proof)]
-                 (store/transaction! conn witness!
+                 (store/transaction! conn witness! #(Instant/ofEpochMilli (clock))
                    (fn [tx]
                      (when (and (< (clock) options-expires) (authorized? enrollment code) (store/enroll-key! tx registration))
                        (record-counter! tx (:id registration) count)
@@ -107,10 +108,12 @@
 
 (defn revoke!
   ([conn key-id] (revoke! conn nil key-id))
-  ([conn witness! key-id]
+  ([conn witness! key-id] (revoke! conn witness! store/*audit-clock* key-id))
+  ([conn witness! clock key-id]
    (when (and (string? key-id) (re-matches #"[a-zA-Z0-9_-]{1,2048}" key-id))
-     (store/transaction! conn witness!
+     (store/transaction! conn witness! clock
        (fn [tx]
-         (when (store/revoke-key! tx key-id)
-           (store/audit! tx {:event :key/revoked})
-           true))))))
+         (when-let [key (some #(when (or (= key-id (:id %)) (= key-id (:label %))) %) (store/active-keys tx))]
+           (when (store/revoke-key! tx key-id)
+             (store/audit! tx {:event :key/revoked :key (:label key)})
+             true)))))))
