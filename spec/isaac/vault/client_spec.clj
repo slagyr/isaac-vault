@@ -9,19 +9,28 @@
   (fn [args] (handler (update-keys args as-key))))
 
 (describe "Isaac integration"
-  (it "lists only the request ID and broker summary from the pending client API"
+  (it "uses the configured approval origin and exposes only approval source fields"
     (let [called (atom [])
           send! (fn [& args] (swap! called conj (vec args))
-                  [200 [{"id" "req-7" "summary" "checkout on the moon" "expires" "later"}]])]
-      (should= [{:id "req-7" :summary "checkout on the moon"}]
-               (source/pending (sut/source send!)))
+                  [200 [{"id" "req-7" "summary" "log in to orchard" "expires" "later"
+                         "message" "An agent wants to sign in to orchard once. Approve within 1 minute:"
+                         "quiet" false "link" "https://orchard.example/"}]])]
+      (should= [{:id "req-7" :summary "log in to orchard"
+                 :message "An agent wants to sign in to orchard once. Approve within 1 minute:"
+                 :link "https://approve.example:8443/approval/req-7" :quiet false}]
+               (source/pending (sut/source "https://approve.example:8443" send!)))
       (should= [["GET" "/pending" nil]] @called)))
+
+  (it "refuses to build a link from a malformed request ID"
+    (let [send! (constantly [200 [{"id" "../req-7" "summary" "log in to orchard"}]])]
+      (should-throw clojure.lang.ExceptionInfo "invalid request id"
+                    (source/pending (sut/source "https://approve.example:8443" send!)))))
 
   (it "passes the assertion proof through without parsing or modifying it"
     (let [send! (fn [method path proof]
                   (should= ["POST" "/approve/req-19" "  opaque proof\n"] [method path proof])
                   [200 {"status" "approved"}])]
-      (should= :approved (source/approve (sut/source send!) "req-19" "  opaque proof\n"))))
+      (should= :approved (source/approve (sut/source "https://approve.example:8443" send!) "req-19" "  opaque proof\n"))))
 
   (for [[key-form as-key] [["string keys" identity] ["keyword keys" keyword]]]
     (context key-form

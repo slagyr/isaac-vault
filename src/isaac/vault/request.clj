@@ -32,6 +32,9 @@
         {:error "invalid params"}))
     {:error "unknown action"}))
 
+(defn asker [{:keys [local-pass-name crew]}]
+  (or local-pass-name crew "An agent"))
+
 (defn summary [{:keys [action params]}]
   (case action
     "login" (str "log in to " (:site params))

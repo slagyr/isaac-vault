@@ -21,7 +21,7 @@
                      :main-opts ["-m" "browser.approval-fixture"]}
   :module-test {:extra-paths ["modules/isaac.vault/src" "modules/isaac.vault/resources"]
                 :extra-deps {io.github.slagyr/isaac-agent {:git/url "https://github.com/slagyr/isaac-agent.git"
-                                                          :git/sha "ca149496213a22e4b2b7d38826f0ee11ab226ce5"}}}
+                                                          :git/sha "a879e5a4a3fff4dc081bfff22c08cda32d83dc2d"}}}
   :test {:extra-paths ["spec"] :extra-deps {speclj/speclj {:mvn/version "3.14.1"}}}
   :spec {:jvm-opts ["--enable-native-access=ALL-UNNAMED" "-Dslf4j.internal.verbosity=WARN"] :main-opts ["-m" "speclj.main"]}
   :features {:jvm-opts ["--enable-native-access=ALL-UNNAMED" "-Dslf4j.internal.verbosity=WARN"]

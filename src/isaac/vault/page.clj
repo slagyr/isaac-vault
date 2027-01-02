@@ -1,7 +1,6 @@
 (ns isaac.vault.page
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
-            [isaac.vault.approval :as approval]
             [isaac.vault.broker :as broker]
             [isaac.vault.json :as json]
             [isaac.vault.length :as length]
@@ -27,11 +26,6 @@
           (>= seconds 60) (str (quot seconds 60) " min")
           :else (str seconds " sec"))))
 
-(defn- length-label [policy choice]
-  (if (= "policy" choice)
-    (approval/duration-text (:lease-seconds policy))
-    (some (fn [[id label]] (when (= id choice) label)) length/OPTIONS)))
-
 (defn- may-do [action params policy]
   (case action
     "login" "Sign in"
@@ -44,16 +38,16 @@
              "Make API calls")))
 
 (defn- request-data
-  [now {:keys [id action params policy expires created-at requested-length crew local-pass-name] :as row}]
+  [now {:keys [id action params policy expires created-at requested-length crew] :as row}]
   (let [default (length/default-option policy)
         age (- now created-at)
         remaining (- expires now)
-        label #(length-label policy %)
+        label #(length/label policy %)
         choices (keep (fn [[id text]] (when (length/allowed? policy id) [id text])) length/OPTIONS)]
     {:id id :action action :site (:site params) :summary (request/summary row)
      :address (.getAuthority (URI. (:pin policy))) :may (may-do action params policy)
      :left (brief remaining) :remaining remaining :age age :asked (if (< age 60000) "just now" (str (brief age) " ago"))
-     :by (or local-pass-name crew "An agent") :reported? (some? crew)
+     :by (request/asker row) :reported? (some? crew)
      :length (or requested-length default) :length-label (label (or requested-length default))
      :choices (cond-> (vec choices) (= "policy" default) (conj [default (label default)]))
      :until (case (:tier (length/effective-policy policy (:length row)))
@@ -67,7 +61,7 @@
         :else :answered))
 
 (defn- page-options [broker]
-  {:vault (get broker :name "Isaac") :product? true :tabs (take 2 view/TABS)})
+  {:vault (get broker :name broker/DEFAULT_NAME) :product? true :tabs (take 2 view/TABS)})
 
 (defn- approval-page [broker id]
   (when-let [row (broker/request-row broker id)]

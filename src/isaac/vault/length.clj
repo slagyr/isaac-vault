@@ -1,4 +1,6 @@
-(ns isaac.vault.length)
+(ns isaac.vault.length
+  (:require [clojure.string :as str])
+  (:import (java.time Duration)))
 
 (def MAX_LEASE_SECONDS 31536000)
 (def OPTIONS [["once" "Once" 0] ["day" "1 day" 86400] ["month" "30 days" 2592000]
@@ -32,3 +34,15 @@
 
 (defn default-option [policy]
   (or (some (fn [[id _ seconds]] (when (= seconds (limit policy)) id)) OPTIONS) "policy"))
+
+(defn duration-text [seconds]
+  (let [duration (Duration/ofSeconds seconds)
+        parts [[(.toDays duration) "day"] [(.toHoursPart duration) "hour"]
+               [(.toMinutesPart duration) "minute"] [(.toSecondsPart duration) "second"]]]
+    (str/join ", " (for [[n unit] parts :when (pos? n)]
+                     (str n " " unit (when (> n 1) "s"))))))
+
+(defn label [policy choice]
+  (if (= "policy" choice)
+    (duration-text (:lease-seconds policy))
+    (some (fn [[id text]] (when (= id choice) text)) OPTIONS)))
