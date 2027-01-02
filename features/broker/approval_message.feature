@@ -21,13 +21,11 @@ Feature: Approval message — what the vault asks Isaac to tell the approver
       | crew   | scrapper |
       | length | 30 days  |
 
-  @wip
   Scenario: a waiting request offers a message and its link
     Then the approval source offers:
       | id    | message                                                                        | link                                        | quiet |
       | req-1 | scrapper wants to sign in to logbook for 30 days. Approve within 5 minutes: | https://approve.example:8443/approval/req-1 | false |
 
-  @wip
   Scenario: asking again after nobody answered is quiet for an hour
     Given the broker clock is "2027-01-01T12:06:00Z"
     And the agent requested:
@@ -48,7 +46,6 @@ Feature: Approval message — what the vault asks Isaac to tell the approver
       | id    | quiet |
       | req-3 | false |
 
-  @wip
   Scenario: asking again after an approval was used up is not quiet
     Given key "stella-phone" approves "req-1" for "once"
     And the agent requested:

@@ -1,5 +1,6 @@
 (ns isaac.vault.broker
   (:require [isaac.vault.approval :as approval]
+            [isaac.vault.approval-notice :as notice]
             [isaac.vault.call :as call]
             [isaac.vault.call-http :as call-http]
             [isaac.vault.enrollment :as enrollment]
@@ -26,9 +27,11 @@
 (def DEFAULT_PER_ACTION_PER_MINUTE 5)
 (def HTTP_ORIGIN_AUDIT_WINDOW_MS 60000)
 (def MAX_CONCURRENT_CALLS 4)
+(def DEFAULT_NAME "Isaac")
 
 (defrecord Broker [conn lock requests limits recent origin-refusals clock verifier policy mac-key vault executor
-                   issue-handle! witness! enrollment sessions call-recent call-slots call-transport secret-cache browser-uses stream-uses name verified-grants]
+                   issue-handle! witness! enrollment sessions call-recent call-slots call-transport secret-cache
+                   browser-uses stream-uses name verified-grants notice-history]
   Closeable
   (close [_]
     (locking lock
@@ -53,7 +56,7 @@
   [{:keys [db-path approval-origin credentials clock policy mac-key vault executor issue-handle! witness! enrollment
            max-pending per-action-per-minute call-transport name]
     :or {max-pending DEFAULT_MAX_PENDING per-action-per-minute DEFAULT_PER_ACTION_PER_MINUTE
-         name "Isaac" clock #(Instant/now) issue-handle! #(str "s-" (integrity/nonce))}}]
+         name DEFAULT_NAME clock #(Instant/now) issue-handle! #(str "s-" (integrity/nonce))}}]
   (when-not (and (request/plain-text? 40 name) (string? db-path) (not-empty db-path)
                  (bytes? mac-key) (= 32 (alength ^bytes mac-key))
                  (ifn? vault)
@@ -72,7 +75,8 @@
                   (enrollment/open conn approval-origin enrollment #(.toEpochMilli ^Instant (clock)) witness!
                                    (fn [tx id count] (grants/advance-counter! tx mac-key id count))))
                 (session/open executor) (atom {}) (Semaphore. MAX_CONCURRENT_CALLS) call-transport
-                (cache/open #(.toEpochMilli ^Instant (clock))) (atom {}) (atom {}) name (grants/verification-cache))
+                (cache/open #(.toEpochMilli ^Instant (clock))) (atom {}) (atom {}) name (grants/verification-cache)
+                (atom (notice/history)))
       (catch Exception e (.close conn) (throw e)))))
 
 (defn- current-verifier [{:keys [conn verifier enrollment verified-grants]}]
@@ -169,9 +173,10 @@
 
 (defn page-now [broker] (now-ms broker))
 
-(defn waiting-rows [broker]
-  (let [now (now-ms broker)]
-    (->> @(:requests broker) vals (filter #(pending? now %)) (sort-by (juxt :expires :id)))))
+(defn- waiting-at [broker now]
+  (->> @(:requests broker) vals (filter #(pending? now %)) (sort-by (juxt :expires :id))))
+
+(defn waiting-rows [broker] (waiting-at broker (now-ms broker)))
 
 (defn request-row [broker id]
   (when-let [row (get @(:requests broker) id)]
@@ -207,8 +212,12 @@
 (defn- pending-summary [{:keys [id expires] :as row}]
   {:id id :summary (request/summary row) :expires (str (Instant/ofEpochMilli expires))})
 
-(defn pending [broker]
-  (mapv pending-summary (waiting-rows broker)))
+(defn pending [{:keys [lock name] :as broker}]
+  (locking lock
+    (let [now (now-ms broker)
+          vault-name (when (not= DEFAULT_NAME name) name)]
+      (mapv #(assoc (pending-summary %) :message (notice/message vault-name now %) :quiet (nil? (:noticed-at %)))
+            (waiting-at broker now)))))
 
 (defn pending-request [broker id]
   (let [row (get @(:requests broker) id)]
@@ -314,6 +323,36 @@
           (assoc row :status "executing" :authorized-at now :authorization authorization)
           (assoc row :status "pending"))))))
 
+(defn- matching-pending [{:keys [requests]} now row]
+  (let [scope (notice/scope row)]
+    (filter #(and (pending? now %) (= scope (notice/scope %))) (vals @requests))))
+
+(defn- open-notice! [{:keys [notice-history] :as broker} now row]
+  (if (or (some :noticed-at (matching-pending broker now row))
+          (notice/within-window? @notice-history now row))
+    row
+    (do (swap! notice-history notice/remember now row)
+        (assoc row :noticed-at now))))
+
+(defn- quiet-notice! [requests row]
+  (when (:noticed-at row)
+    (swap! requests update (:id row) dissoc :noticed-at)))
+
+(defn- approval-notice! [{:keys [requests notice-history] :as broker} now row]
+  (let [[oldest & others] (sort-by notice/request-number (matching-pending broker now row))]
+    (if oldest
+      (when-not (:noticed-at oldest)
+        ;; Promoting a repeat starts a new window. Reusing a grant for an already
+        ;; loud request does not keep extending that request's notification window.
+        (doseq [other others] (quiet-notice! requests other))
+        (swap! notice-history notice/remember now oldest)
+        (swap! requests assoc-in [(:id oldest) :noticed-at] now))
+      (swap! notice-history notice/clear row))))
+
+(defn- denial-notice! [{:keys [requests notice-history] :as broker} now row]
+  (swap! notice-history notice/remember now row)
+  (doseq [waiting (matching-pending broker now row)] (quiet-notice! requests waiting)))
+
 (defn- create! [{:keys [requests limits recent lock] :as broker} {:keys [action] :as intent} policy]
   (locking lock
     (let [now (now-ms broker)
@@ -326,10 +365,13 @@
         (throttle! broker intent "rate limited" "rate-limit")
 
         :else
-        (let [row (create-row! broker intent policy now)]
+        (let [created (create-row! broker intent policy now)
+              row (if (= "pending" (:status created)) (open-notice! broker now created) created)]
           (swap! recent assoc action (conj within-window now))
           (swap! requests assoc (:id row) row)
-          (when (= "executing" (:status row)) (refresh-retention! broker (:ref policy)))
+          (when (= "executing" (:status row))
+            (approval-notice! broker now row)
+            (refresh-retention! broker (:ref policy)))
           row)))))
 
 (defn- call-grant [{:keys [mac-key] :as broker} intent now]
@@ -363,7 +405,7 @@
               (let [now (now-ms broker)
                     intent (assoc intent :policy policy)]
                 (if-let [grant (call-grant broker intent now)]
-                  {:id (:id grant) :status "approved"}
+                  (do (approval-notice! broker now intent) {:id (:id grant) :status "approved"})
                   (ask-call! broker intent now))))
             :else (let [{:keys [id status] :as row} (create! broker intent policy)]
               (if (:error row) row {:id id :status (if (= "executing" status) (complete! broker row) status)})))
@@ -392,6 +434,7 @@
                          {:expires-at (:expires row) :terminal-id id}))
                      (transaction! broker #(grants/claim-call! % mac-key (current-verifier broker) intent now id)))]
       (when claimed?
+        (approval-notice! broker now intent)
         (when on-claim! (on-claim! claimed?))
         (when (or terminal? (= :per-use (:tier claimed?)))
           (refresh-retention! broker (get-in intent [:policy :ref])))
@@ -528,6 +571,7 @@
                                           (authorize! % broker attempt proof)))]
                          (when claimed
                            (swap! requests assoc id (dissoc claimed :browser-nonces))
+                           (approval-notice! broker (now-ms broker) claimed)
                            (refresh-retention! broker (get-in claimed [:policy :ref]))
                            claimed))))]
      (if execution (do (when-not (= "call" (:action execution)) (complete! broker execution)) "approved") "refused"))))
@@ -571,6 +615,7 @@
                         outcome (transaction! broker #(authorize-terminal! % broker id row verify!))]
                     (when (map? outcome)
                       (swap! requests assoc id outcome)
+                      (approval-notice! broker (now-ms broker) outcome)
                       (refresh-retention! broker (get-in outcome [:policy :ref])))
                     outcome))]
     ;; No assertion exists to re-verify on grant reuse; terminal approval authorizes this request only.
@@ -578,10 +623,12 @@
 
 (defn deny! [{:keys [lock requests] :as broker} id]
   (locking lock
-    (let [row (get @requests id)]
-      (if (and (= "pending" (:status row)) (not (expired? (now-ms broker) row)))
+    (let [row (get @requests id)
+          now (now-ms broker)]
+      (if (pending? now row)
         (do (transaction! broker #(store/audit! % (action-event row :request/denied)))
             (swap! requests assoc-in [id :status] "denied")
+            (denial-notice! broker now row)
             "denied")
         "refused"))))
 

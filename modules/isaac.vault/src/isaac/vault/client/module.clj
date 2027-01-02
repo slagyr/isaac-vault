@@ -46,25 +46,36 @@
       (let [response (.send client (.build request) (HttpResponse$BodyHandlers/ofString))]
         [(.statusCode response) (json/parse-string (.body response))]))))
 
-(defn source [send!]
-  (reify approval/ApprovalSource
-    (pending [_]
-      (let [[status rows] (send! "GET" "/pending" nil)]
-        (when-not (and (= 200 status) (vector? rows))
-          (throw (ex-info "pending requests unavailable" {})))
-        (mapv (fn [row] {:id (get row "id") :summary (get row "summary")}) rows)))
-    (approve [_ id proof]
-      (let [[status body] (send! "POST" (request-path "approve" id) proof)]
-        (if (and (= 200 status) (= "approved" (get body "status"))) :approved :refused)))
-    (deny [_ id]
-      (let [[status body] (send! "POST" (request-path "deny" id) nil)]
-        (when-not (and (= 200 status) (= "denied" (get body "status")))
-          (throw (ex-info "denial refused" {})))))))
+(defn- approval-url [origin id]
+  (str origin (request-path "approval" id)))
+
+(defn- source-row [origin {:strs [id summary message quiet]}]
+  (cond-> {:id id :summary summary :link (approval-url origin id)}
+    (some? message) (assoc :message message)
+    (some? quiet) (assoc :quiet quiet)))
+
+(defn source [origin send!]
+  (let [origin (https-origin! origin)]
+    (reify approval/ApprovalSource
+      (pending [_]
+        (let [[status rows] (send! "GET" "/pending" nil)]
+          (when-not (and (= 200 status) (vector? rows))
+            (throw (ex-info "pending requests unavailable" {})))
+          (mapv #(source-row origin %) rows)))
+      (approve [_ id proof]
+        (let [[status body] (send! "POST" (request-path "approve" id) proof)]
+          (if (and (= 200 status) (= "approved" (get body "status"))) :approved :refused)))
+      (deny [_ id]
+        (let [[status body] (send! "POST" (request-path "deny" id) nil)]
+          (when-not (and (= 200 status) (= "denied" (get body "status")))
+            (throw (ex-info "denial refused" {}))))))))
 
 (defn- approval-origin! []
   (https-origin! (config/resolved-slice [:vault :approval-origin] {:root (root/current-root) :fs (nexus/get :fs)})))
 
-(defn approval-source [] (source (partial -http-call! (approval-origin!))))
+(defn approval-source []
+  (let [origin (approval-origin!)]
+    (source origin (partial -http-call! origin))))
 
 (defn socket-call! [^String path request]
   (with-open [socket (SocketChannel/open StandardProtocolFamily/UNIX)]
@@ -81,7 +92,7 @@
 
 (defn- approval-link [{:strs [id status]}]
   (when (and (= "pending" status) (request-id? id))
-    (try (str (approval-origin!) (request-path "approval" id))
+    (try (approval-url (approval-origin!) id)
          (catch Exception _ nil))))
 
 (defn- tool-call [socket-path message]

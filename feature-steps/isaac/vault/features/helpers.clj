@@ -3,6 +3,7 @@
             [clojure.string :as str]
             [gherclj.core :as g]
             [isaac.agent.approval.cli]
+            [isaac.agent.approval.registry :as approvals]
             [isaac.foundation.cli.api :as cli-api]
             [isaac.foundation.config.api :as config-api]
             [isaac.vault.api :as api]
@@ -224,15 +225,30 @@
                   proof (auth/assertion (g/get-in [:keys label]) challenge origin)]
               (g/assoc! :page-result (client-call origin "POST" (str "/approve/" page-id) proof)))))))))
 
+(defn- vault-module-index []
+  (let [manifest (edn/read-string (slurp "modules/isaac.vault/resources/isaac-manifest.edn"))]
+    {(:id manifest) {:manifest manifest}}))
+
+(defn- with-approval-client [f]
+  (with-redefs [config-api/resolved-slice (constantly (g/get :origin))
+                module/-http-call! (fn [origin method path proof]
+                                     (let [[status _ body] (client-call origin method path proof)]
+                                       [status (json/read-json body)]))]
+    (f)))
+
 (defn approval-source-pending! []
-  (let [manifest (edn/read-string (slurp "modules/isaac.vault/resources/isaac-manifest.edn"))
-        options {:_raw-args [] :config {:module-index {(:id manifest) {:manifest manifest}}}}
-        output (with-redefs [config-api/resolved-slice (constantly (g/get :origin))
-                             module/-http-call! (fn [origin method path proof]
-                                                  (let [[status _ body] (client-call origin method path proof)]
-                                                    [status (json/read-json body)]))]
-                 (with-out-str (cli-api/run :approvals options)))]
-    (g/assoc! :approval-source-output output)))
+  (let [options {:_raw-args [] :config {:module-index (vault-module-index)}}]
+    (g/assoc! :approval-source-output (with-approval-client #(with-out-str (cli-api/run :approvals options))))))
+
+(defn- select-columns [{:keys [headers]} rows]
+  (mapv #(select-keys % (map keyword headers)) rows))
+
+(defn approval-source-offers [table]
+  (let [expected (cond->> (records table)
+                   (some #{"quiet"} (:headers table)) (mapv #(update % :quiet {"true" true "false" false})))
+        entry (get (approvals/sources (vault-module-index)) "vault")
+        requests (with-approval-client #(approvals/pending-from entry))]
+    (g/should= expected (select-columns table requests))))
 
 (defn approval-source-returns [table]
   (g/should= (apply str (for [{:keys [id summary]} (records table)] (str "vault  " id "  " summary "\n")))
@@ -306,7 +322,7 @@
       (g/should= (update expected :code parse-long) (select-keys response (keys expected)))
       (g/should= expected response))))
 (defn client-response [expected] (g/should= expected (g/get :client)))
-(defn client-records [table] (g/should= (records table) (g/get :client)))
+(defn client-records [table] (g/should= (records table) (select-columns table (g/get :client))))
 (defn status [id table]
   (let [expected (kv table)
         response (agent-call! {:op "status" :id id})]

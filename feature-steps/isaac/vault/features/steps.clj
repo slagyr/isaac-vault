@@ -58,6 +58,7 @@
 (defthen "the page headers include:" helpers/page-headers)
 (defwhen "the approval source lists pending requests" helpers/approval-source-pending!)
 (defthen "the approval source returns:" helpers/approval-source-returns)
+(defthen "the approval source offers:" helpers/approval-source-offers)
 
 (defgiven "{n:int} wrong passphrases were typed for \"{id:string}\"" helpers/wrong-passphrases!)
 (defwhen "the client opens the list of waiting requests" helpers/open-waiting-list!)
