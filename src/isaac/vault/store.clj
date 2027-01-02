@@ -156,7 +156,7 @@
   "Reducible snapshot of the indexed time window [start, end), newest first.
    Read short batches so grouping and decoding never hold the writer's lock."
   [conn start end]
-  (let [max-seq (or (:seq (audit-head conn)) 0)
+  (let [max-seq (locking conn (or (:seq (audit-head conn)) 0))
         batch-size 128]
     (reify clojure.lang.IReduceInit
       (reduce [_ rf initial]

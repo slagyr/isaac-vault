@@ -49,6 +49,16 @@
       (should= ["latest" "first" "second"]
                (mapv :id (reduce conj [] (sut/audit-window conn 100 300))))))
 
+  (it "takes the activity snapshot head under the writer's connection lock"
+    (with-open [conn (sut/open! ":memory:")]
+      (let [head-locked? (volatile! false)
+            head sut/audit-head]
+        (with-redefs [sut/audit-head (fn [db]
+                                      (vreset! head-locked? (Thread/holdsLock db))
+                                      (head db))]
+          (should= [] (into [] (sut/audit-window conn 0 100))))
+        (should @head-locked?))))
+
   (it "paginates through timestamp ties without decoding older rows or a second batch after early termination"
     (with-open [conn (sut/open! ":memory:")]
       (sut/transaction! conn nil #(Instant/ofEpochMilli 10) #(sut/audit! % {:event :old}))

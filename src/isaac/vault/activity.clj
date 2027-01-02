@@ -17,9 +17,9 @@
 
 (defn- use-line [action site]
   (when-let [what (USE_LABELS action)]
-    {:kind (if (= "login" action) :login :use) :what what :site (text site) :usage? true}))
+    {:kind (if (= "login" action) :login :use) :what what :site (text site) :group? true}))
 
-(defn- failed [action site] (decision :no "Failed" action site))
+(defn- failed [action site] (assoc (decision :no "Failed" action site) :group? true))
 
 (defn- successful-code? [code] (and (integer? code) (<= 200 code 399)))
 
@@ -52,17 +52,17 @@
 (defn- heading [^LocalDate today day]
   (cond (= today day) "Today" (= (.minusDays today 1) day) "Yesterday" :else (str day)))
 
-(defn- add-line [{:keys [lines groups] :as state} day clock {:keys [usage? what site] :as row}]
-  (let [group (when usage? [day what site])]
+(defn- add-line [{:keys [lines groups] :as state} day clock {:keys [group? what detail site] :as row}]
+  (let [group (when group? [day what detail site])]
     (if-let [i (get groups group)]
       (update-in state [:lines i 1 :times] (fnil inc 1))
       (if (= LINE_LIMIT (count lines))
         (assoc state :more? true)
-        (cond-> (update state :lines conj [day (assoc (dissoc row :usage?) :time clock)])
+        (cond-> (update state :lines conj [day (assoc (dissoc row :group?) :time clock)])
           group (assoc-in [:groups group] (count lines)))))))
 
 (defn summarize
-  "Project newest-first audit events onto display-only rows, keeping just the newest 200 groups."
+  "Project newest-first audit events onto display-only rows, keeping just the newest 200 lines."
   [^Instant now ^ZoneId zone events]
   (let [today (today now zone)
         [start end] (range-ms today zone)

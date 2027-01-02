@@ -45,6 +45,25 @@
       (should (:more? overflow))
       (should= 2 (:times (last (rows (:days overflow)))))))
 
+  (it "keeps an approval visible through 250 failures of the same use"
+    (let [approval {:event :request/approved :action "call" :site "orchard" :key "phone"
+                    :time "2027-01-09T17:00:00Z"}
+          failure {:event :call/answered :site "orchard" :code 429 :time "2027-01-09T17:01:00Z"}
+          attempts (cons (assoc failure :time "2027-01-09T17:02:00Z") (repeat 249 failure))
+          {:keys [days more?]} (sut/summarize NOW ZoneOffset/UTC (concat attempts [approval]))]
+      (should= [["Failed" "Use a key" "17:02" 250] ["Approved" "Use a key" "17:00" nil]]
+               (mapv (juxt :what :detail :time :times) (rows days)))
+      (should-not more?)))
+
+  (it "keeps failures of different actions, sites and days separate from each other and successes"
+    (let [failure {:event :action/failed :site "orchard" :action "login" :time "2027-01-09T18:00:00Z"}
+          events [failure (assoc failure :action "checkout") (assoc failure :site "garden")
+                  (assoc failure :event :action/executed)
+                  (assoc failure :time "2027-01-08T18:00:00Z")]
+          {:keys [days]} (sut/summarize NOW ZoneOffset/UTC events)]
+      (should= [4 1] (mapv (comp count second) days))
+      (should= ["Failed" "Failed" "Failed" "Signed in" "Failed"] (mapv :what (rows days)))))
+
   (it "ignores unfinished requests, refusals, throttles, intermediate events and untimed entries"
     (let [events (for [event [:request/created :request/refused :request/throttled :sign-in/fill :session/collected :call/streamed]]
                    {:event event :site "orchard" :code 403 :time (str NOW)})]
