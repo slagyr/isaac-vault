@@ -45,6 +45,14 @@ Feature: Local address — a program streams through the vault without the key
       | body | {"error":"approval needed","id":"req-1"} |
     And practice API "https://model.marigold.example" received 0 calls
 
+  # isaac-yli7
+  @wip
+  Scenario: the person asked sees which program wants in
+    When a program sends "POST" "/model/v1/chat" with pass "teaspoon"
+    And the client opens the list of waiting requests
+    Then the page contains "model"
+    And the page contains "program asked just now"
+
   Scenario: a program without the local pass is turned away
     Given the agent requested:
       | action | call  |
