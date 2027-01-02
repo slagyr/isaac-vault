@@ -140,7 +140,23 @@ path of a root-owned EDN file. Setup takes these values in addition to `:policy`
 The standalone `isaac-vault setup` is the privileged entry point. Do not run
 this through Isaac's agent process.
 
-### Backup passkey and lost phone
+### Manage devices
+
+Open **Devices** at the configured approval origin. The page lists active
+passkeys by label and shows recorded registration and last approval dates.
+Choose a name for the new device and confirm with an existing passkey. On the
+new device, open `/enroll` on the same vault and enter the one-time code. The
+confirming passkey fixes the name; do not enter a separate label for a page
+code. The vault allows one outstanding enrollment code. A new code replaces
+it, it expires after five minutes, and five wrong attempts or a broker restart
+invalidate a page code. Only hand the code to the intended device operator.
+
+Any registered passkey can confirm a removal, including the device being
+removed. The page shows how many approvals will end before prompting for the
+passkey. It never removes the last active device. It permits up to ten active
+devices; root recovery keeps its separate limit of two.
+
+### Root recovery and lost devices
 
 With one active passkey, run `sudo isaac-vault add-key` at the broker host's
 root terminal. On a separate device, open `/enroll` at the exact configured
@@ -153,8 +169,8 @@ from the primary and check that it works before relying on it.
 
 If the phone is lost, run `sudo isaac-vault revoke-key ID` at the root
 terminal, using the lost passkey's credential ID or label. The other key
-continues to approve, and you can use `add-key` again to enroll a replacement.
-Two keys can be active at once. Revocation never reopens first enrollment;
+continues to approve. `add-key` works only when exactly one active key remains
+and a root code never registers a third device. Revocation never reopens first enrollment;
 if no active key remains, `add-key` is unavailable and recovery requires an
 operator. If the lost device had access to handed-off site sessions, revoke
 those at the site as well.
@@ -510,11 +526,13 @@ using real credentials. See [the threat model](THREAT_MODEL.md) for residuals.
   calendar days of activity, with repeated uses grouped and at most 200 lines.
   Activity shows site, action and device labels, never request or response details.
   Older audit entries that have no timestamp do not appear.
-  With setup enrollment enabled, `GET /enroll` serves the passkey enrollment
-  page and `POST /register/options` / `POST /register` require the one-time
-  code from setup or `add-key`. Only the peer-checked root admin socket
-  accepts backup code issuance; the agent socket never accepts enrollment
-  operations. Approval and execution are separate:
+  `GET /devices` uses the same guard and lists active device labels and dates
+  without credential IDs. `POST /devices/options` / `POST /devices/confirm`
+  use single-use WebAuthn challenges separate from approval. The registration
+  page is `GET /enroll`; `POST /register/options` / `POST /register` require a
+  one-time code from setup, root recovery, or Devices. These POSTs require the
+  exact approval Origin and Host. Device management and enrollment are not
+  exposed through the local address or agent socket. Approval and execution are separate:
   an accepted assertion can still produce a failed agent action.
 * **Audit:** collect daemon stdout in an independent append-only sink. Each
   committed event emits a JSON checkpoint with `seq` and `digest`. New events

@@ -45,7 +45,7 @@
               key)) labels)))
 
 (defn- registration [service code supplied-label key]
-  (when-let [options (enrollment/begin! (:enrollment service) code supplied-label)]
+  (when-let [options (enrollment/begin! (:registration-ceremony service) code supplied-label)]
     (auth/attestation key (get options "publicKey") ORIGIN)))
 
 (defn- race [f g]
@@ -87,12 +87,12 @@
   (it "uses only the signed name, records who enrolled it, and does not store the code in plaintext"
     (let [code (add! @service "tablet" @phone)
           key (auth/create "different-name")
-          ceremony (:ceremony (:enrollment @service))]
+          ceremony (:ceremony (:registration-ceremony @service))]
       (should (<= 10 (alength (integrity/decode code))))
       (should= (integrity/hash-edn code) (:code-hash @ceremony))
       (should-not-contain code (pr-str @ceremony))
       (let [proof (registration @service code "different-name" key)]
-        (should= "registered" (enrollment/finish! (:enrollment @service) code proof))
+        (should= "registered" (enrollment/finish! (:registration-ceremony @service) code proof))
         (should= #{"phone" "tablet"} (set (map :label (store/active-keys (:conn @service)))))
         (should= {:event :key/registered :key "tablet" :by "phone" :time (str START)}
                  (last (store/audit-events (:conn @service)))))))
@@ -121,7 +121,7 @@
   (it "replaces the previous code and clears the new code after five wrong attempts across both endpoints"
     (let [old (add! @service "old" @phone)
           code (add! @service "new" @phone)
-          enrollment (:enrollment @service)
+          enrollment (:registration-ceremony @service)
           proof (registration @service code nil (auth/create "new"))]
       (should (not= old code))
       (should-be-nil (enrollment/begin! enrollment old nil)) ; attempt 1
@@ -152,7 +152,7 @@
       (should= "tablet" (:by (last (store/audit-events (:conn @service)))))
       (let [code (add! @service "tablet" @phone)
             proof (registration @service code nil (auth/create "tablet"))]
-        (should= "registered" (enrollment/finish! (:enrollment @service) code proof)))
+        (should= "registered" (enrollment/finish! (:registration-ceremony @service) code proof)))
       (should= 403 (first (confirm! @service before)))
       (should= 2 (count (store/active-keys (:conn @service))))))
 
@@ -160,7 +160,7 @@
     (apply seed! @service (map #(str "device-" %) (range 8)))
     (let [code (add! @service "tenth" @phone)
           proof (registration @service code nil (auth/create "tenth"))
-          finish #(enrollment/finish! (:enrollment @service) code proof)]
+          finish #(enrollment/finish! (:registration-ceremony @service) code proof)]
       (should= ["refused" "registered"] (sort (race finish finish)))
       (should= 10 (count (store/active-keys (:conn @service))))
       (should= "refused" (get (options! @service "add" "eleventh") "status"))))
@@ -169,7 +169,7 @@
     (let [root! #(daemon/admin-reply @service nil (json/write-json {:op "add-key" :code-hash (integrity/hash-edn BOOTSTRAP)}))]
       (should= {:status "issued"} (root!))
       (seed! @service "tablet")
-      (should-be-nil (enrollment/begin! (:enrollment @service) BOOTSTRAP "spare"))
+      (should-be-nil (enrollment/begin! (:registration-ceremony @service) BOOTSTRAP "spare"))
       (should= "full" (:status (root!)))
       (seed! @service "spare")
       (should= {:status "full" :active 3} (root!)))))

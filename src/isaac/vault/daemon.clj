@@ -76,7 +76,7 @@
           fields (set (keys body))]
       (cond
         (and (= #{"op" "code-hash"} fields) (= "add-key" op))
-        (enrollment/backup-result! (when (:setup-enrollment? broker) (:enrollment broker)) code-hash)
+        (enrollment/backup-result! (when (:setup-enrollment? broker) (:registration-ceremony broker)) code-hash)
 
         (and (= #{"op" "id"} fields) (= "revoke-key" op) (admin/key-id? id))
         {:ok (boolean (broker/revoke-key! broker id))}
@@ -162,7 +162,7 @@
         origins (get headers "Origin")]
     (if (page/approval-route? path)
       (page/response broker origin method path hosts origins)
-      (or (when (and (:enrollment broker) (= 1 (count hosts)))
+      (or (when (and (:registration-ceremony broker) (= 1 (count hosts)))
             (enrollment-page broker origin (first hosts) method path))
           (let [[status body] (client-reply broker origin method path hosts origins read-proof!)]
             [status {"Content-Type" "application/json; charset=utf-8" "Cache-Control" "no-store"

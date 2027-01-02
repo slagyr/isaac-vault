@@ -79,17 +79,17 @@
 
 (def REGISTER_PATHS #{"/register" "/register/options"})
 
-(defn registration [{:keys [enrollment]} method path proof]
+(defn registration [{:keys [registration-ceremony]} method path proof]
   (let [refused [403 {:status "refused"}]
         {:strs [code label] :as body} (parse proof)]
-    (if-not (and (= "POST" method) enrollment (map? body))
+    (if-not (and (= "POST" method) registration-ceremony (map? body))
       refused
       (if (= path "/register/options")
         (if-let [options (when (#{#{"code" "label"} #{"code"}} (set (keys body)))
-                           (enrollment/begin! enrollment code label))]
+                           (enrollment/begin! registration-ceremony code label))]
           [200 options] refused)
         (if (and (= #{"code" "proof"} (set (keys body))) (map? (get body "proof"))
-                 (= "registered" (enrollment/finish! enrollment code (json/write-json (get body "proof")))))
+                 (= "registered" (enrollment/finish! registration-ceremony code (json/write-json (get body "proof")))))
           [200 {:status "registered"}] refused)))))
 
 (def DEVICE_PATHS #{"/devices/options" "/devices/confirm"})

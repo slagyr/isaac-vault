@@ -30,7 +30,7 @@
 (def DEFAULT_NAME "Isaac")
 
 (defrecord Broker [conn lock requests limits recent origin-refusals clock verifier policy mac-key vault executor
-                   issue-handle! witness! enrollment setup-enrollment? device-challenges sessions call-recent call-slots call-transport secret-cache
+                   issue-handle! witness! registration-ceremony setup-enrollment? device-challenges sessions call-recent call-slots call-transport secret-cache
                    browser-uses stream-uses name verified-grants notice-history]
   Closeable
   (close [_]
@@ -75,17 +75,20 @@
                                       (fn [tx id count] (grants/advance-counter! tx mac-key id count)))
             ceremony (assoc ceremony :active-keys #(active-registrations conn verifier))]
         (->Broker conn (Object.) (atom {}) {:max-pending max-pending :per-action-per-minute per-action-per-minute}
-                (atom {}) (atom {}) clock verifier policy (aclone ^bytes mac-key) vault executor issue-handle! witness!
-                ceremony (some? enrollment) (atom {})
-                (session/open executor) (atom {}) (Semaphore. MAX_CONCURRENT_CALLS) call-transport
-                (cache/open #(.toEpochMilli ^Instant (clock))) (atom {}) (atom {}) name (grants/verification-cache)
-                (atom (notice/history))))
+                  (atom {}) (atom {}) clock verifier policy (aclone ^bytes mac-key) vault executor issue-handle! witness!
+                  ceremony (some? enrollment) (atom {})
+                  (session/open executor) (atom {}) (Semaphore. MAX_CONCURRENT_CALLS) call-transport
+                  (cache/open #(.toEpochMilli ^Instant (clock))) (atom {}) (atom {}) name (grants/verification-cache)
+                  (atom (notice/history))))
       (catch Exception e (.close conn) (throw e)))))
 
 (defn- active-registrations [conn verifier]
   (locking conn
-    (let [revoked (store/revoked-key-ids conn)]
-      (into (store/active-keys conn) (remove #(revoked (:id %))) (vals (:entries verifier))))))
+    (let [enrolled (store/active-keys conn)]
+      (if (empty? (:entries verifier))
+        enrolled
+        (let [revoked (into (store/revoked-key-ids conn) (map :id) enrolled)]
+          (into enrolled (remove #(revoked (:id %))) (vals (:entries verifier))))))))
 
 (defn- current-verifier [{:keys [conn verifier setup-enrollment? verified-grants]}]
   (let [registrations (active-registrations conn verifier)]
@@ -681,9 +684,8 @@
                   true)
               (transaction! broker (fn [tx] (grants/revoke! tx mac-key id))))))
 
-(defn- retire-key! [tx {:keys [id label] :as registration} signer]
-  (when (or (store/revoke-key! tx id)
-            (store/revoke-configured-key! tx registration))
+(defn- retire-key! [tx {:keys [label] :as registration} signer]
+  (when (store/revoke-configured-key! tx registration)
     (store/audit! tx (cond-> {:event :key/revoked :key label} signer (assoc :by signer)))
     true))
 
@@ -739,7 +741,7 @@
               (retire-key! tx registration signer))
             signer))))))
 
-(defn confirm-device! [{:keys [conn lock enrollment device-challenges] :as broker} purpose label challenge proof]
+(defn confirm-device! [{:keys [conn lock registration-ceremony device-challenges] :as broker} purpose label challenge proof]
   (locking lock
     (let [[pending _] (swap-vals! device-challenges dissoc challenge)
           verify! #(verify-device! % broker (get pending challenge) purpose label challenge proof)]
@@ -747,7 +749,7 @@
         "add" (locking conn
                 (when-let [signer (transaction! broker verify!)]
                   (let [code (integrity/nonce)]
-                    (enrollment/issue-page! enrollment (integrity/hash-edn code) label signer)
+                    (enrollment/issue-page! registration-ceremony (integrity/hash-edn code) label signer)
                     {:status "issued" :code code})))
         "remove" (when (revoke! broker #(transaction! broker verify!)) {:status "removed"})
         nil))))
