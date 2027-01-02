@@ -12,11 +12,10 @@
              ["checkout" "orchard"] (assoc FIXTURE :tier :per-use)
              ["call" "orchard"]    (assoc FIXTURE :tier :standing :header "X-Api-Key" :allowed-calls [["POST" "/fruit"]])})
 
-(defn- pending [service]
-  (second (api/client service "GET" "/pending" nil)))
-
 (defn- notice [service id]
-  (first (filter #(= id (:id %)) (pending service))))
+  (let [[status rows] (api/client service "GET" "/pending" nil)]
+    (should= 200 status)
+    (first (filter #(= id (:id %)) rows))))
 
 (defn- quiet? [service reply]
   (:quiet (notice service (:id reply))))
@@ -118,4 +117,9 @@
         (should= true (quiet? service repeat-ask))
         (should= "approved" (broker/approve-terminal! service (:id repeat-ask) (constantly true))))
       (should= false (quiet? service (checkout! service 50)))))
+
+  (it "starts with no notice history when a broker is opened"
+    (broker/deny! @service (:id (login! @service "scrapper")))
+    (with-open [fresh (broker/open! @options)]
+      (should= false (quiet? fresh (login! fresh "scrapper")))))
   )
