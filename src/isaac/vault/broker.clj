@@ -30,7 +30,7 @@
 (def DEFAULT_NAME "Isaac")
 
 (defrecord Broker [conn lock requests limits recent origin-refusals clock verifier policy mac-key vault executor
-                   issue-handle! witness! enrollment sessions call-recent call-slots call-transport secret-cache
+                   issue-handle! witness! enrollment setup-enrollment? device-challenges sessions call-recent call-slots call-transport secret-cache
                    browser-uses stream-uses name verified-grants notice-history]
   Closeable
   (close [_]
@@ -52,6 +52,8 @@
                 :lease (and reusable? (int? lease-seconds) (<= 1 lease-seconds length/MAX_LEASE_SECONDS))
                 false)))))
 
+(declare active-registrations)
+
 (defn open!
   [{:keys [db-path approval-origin credentials clock policy mac-key vault executor issue-handle! witness! enrollment
            max-pending per-action-per-minute call-transport name]
@@ -69,24 +71,29 @@
   (let [verifier (approval/verifier approval-origin credentials)
         conn (store/open! db-path)]
     (try
-      (->Broker conn (Object.) (atom {}) {:max-pending max-pending :per-action-per-minute per-action-per-minute}
+      (let [ceremony (enrollment/open conn approval-origin enrollment #(.toEpochMilli ^Instant (clock)) witness!
+                                      (fn [tx id count] (grants/advance-counter! tx mac-key id count)))
+            ceremony (assoc ceremony :active-keys #(active-registrations conn verifier))]
+        (->Broker conn (Object.) (atom {}) {:max-pending max-pending :per-action-per-minute per-action-per-minute}
                 (atom {}) (atom {}) clock verifier policy (aclone ^bytes mac-key) vault executor issue-handle! witness!
-                (when enrollment
-                  (enrollment/open conn approval-origin enrollment #(.toEpochMilli ^Instant (clock)) witness!
-                                   (fn [tx id count] (grants/advance-counter! tx mac-key id count))))
+                ceremony (some? enrollment) (atom {})
                 (session/open executor) (atom {}) (Semaphore. MAX_CONCURRENT_CALLS) call-transport
                 (cache/open #(.toEpochMilli ^Instant (clock))) (atom {}) (atom {}) name (grants/verification-cache)
-                (atom (notice/history)))
+                (atom (notice/history))))
       (catch Exception e (.close conn) (throw e)))))
 
-(defn- current-verifier [{:keys [conn verifier enrollment verified-grants]}]
-  (assoc (if enrollment
-           (approval/verifier (:origin verifier) (store/active-keys conn))
-           (let [revoked (store/revoked-key-ids conn)]
-             (if (seq revoked)
-               (update verifier :entries (fn [entries] (into {} (remove #(revoked (:id (val %)))) entries)))
-               verifier)))
-         :verified-grants verified-grants))
+(defn- active-registrations [conn verifier]
+  (locking conn
+    (let [revoked (store/revoked-key-ids conn)]
+      (into (store/active-keys conn) (remove #(revoked (:id %))) (vals (:entries verifier))))))
+
+(defn- current-verifier [{:keys [conn verifier setup-enrollment? verified-grants]}]
+  (let [registrations (active-registrations conn verifier)]
+    (assoc (if (and (not setup-enrollment?) (= (count registrations) (count (:entries verifier)))
+                    (every? (set (vals (:entries verifier))) registrations))
+             verifier
+             (approval/verifier (:origin verifier) registrations))
+           :verified-grants verified-grants)))
 
 (defn- transaction! [{:keys [conn witness! clock]} f] (store/transaction! conn witness! clock f))
 
@@ -201,13 +208,31 @@
     {:id id :action action :site (:site params) :granted-at authorized-at :expires-at ends
      :tier :per-use :uses (if terminal-call 0 1)}))
 
-(defn approved [{:keys [conn mac-key policy lock requests] :as broker}]
+(defn- passkey-approvals [{:keys [conn mac-key policy] :as broker} now uses]
+  (grants/approved conn mac-key (current-verifier broker) policy now (live-uses uses :id)))
+
+(defn approved [{:keys [conn lock requests] :as broker}]
   (locking lock
     (locking conn
       (let [now (now-ms broker)
             uses (vec (managed-uses broker))
-            stored (grants/approved conn mac-key (current-verifier broker) policy now (live-uses uses :id))]
-        (into stored (terminal-approvals @requests now (live-uses uses :terminal-id)))))))
+            stored (passkey-approvals broker now uses)]
+        (into (mapv #(dissoc % :credential) stored)
+              (terminal-approvals @requests now (live-uses uses :terminal-id)))))))
+
+(defn- approval-counts [broker]
+  (frequencies (map :credential (passkey-approvals broker (now-ms broker) (managed-uses broker)))))
+
+(defn devices [{:keys [conn lock verifier] :as broker}]
+  (locking lock
+    (locking conn
+      (let [dates (store/device-dates conn)
+            counts (approval-counts broker)]
+        (->> (active-registrations conn verifier)
+             (map (fn [{:keys [id label]}]
+                    (assoc (dates id) :label label :approvals (get counts id 0))))
+             (sort-by :label)
+             vec)))))
 
 (defn- pending-summary [{:keys [id expires] :as row}]
   {:id id :summary (request/summary row) :expires (str (Instant/ofEpochMilli expires))})
@@ -554,6 +579,7 @@
         :else
         (do
           (grants/advance-counter! tx mac-key (:credential verified) (:count verified))
+          (store/record-key-approval! tx (:credential verified) now)
           (let [authorization (or (grants/issue-and-claim! tx mac-key (select-keys row [:id :action :params :nonce :expires :origin :policy :length])
                                                                proof verified now)
                                   (throw (ex-info "grant already claimed" {})))]
@@ -655,14 +681,73 @@
                   true)
               (transaction! broker (fn [tx] (grants/revoke! tx mac-key id))))))
 
-(defn revoke-key! [{:keys [conn witness! clock enrollment verifier] :as broker} id]
+(defn- retire-key! [tx {:keys [id label] :as registration} signer]
+  (when (or (store/revoke-key! tx id)
+            (store/revoke-configured-key! tx registration))
+    (store/audit! tx (cond-> {:event :key/revoked :key label} signer (assoc :by signer)))
+    true))
+
+(defn revoke-key! [{:keys [verifier] :as broker} selector]
   (revoke! broker
-           #(if enrollment
-              (enrollment/revoke! conn witness! clock id)
-              (let [matches (filter (fn [{:keys [label] credential-id :id}] (or (= label id) (= credential-id id)))
-                                    (vals (:entries verifier)))]
-                (when (= 1 (count matches))
-                  (transaction! broker (fn [tx]
-                                         (when (store/revoke-configured-key! tx (first matches))
-                                           (store/audit! tx {:event :key/revoked :key (:label (first matches))})
-                                           true))))))))
+           #(transaction! broker
+              (fn [tx]
+                (let [matches (filter (fn [{:keys [id label]}] (or (= label selector) (= id selector)))
+                                      (active-registrations tx verifier))]
+                  (when (= 1 (count matches)) (retire-key! tx (first matches) nil)))))))
+
+(def MAX_DEVICE_CHALLENGES 32)
+
+(defn- device-target [keys purpose label]
+  (when (approval/label? label)
+    (case purpose
+      "add" (when (and (<= 1 (count keys) (dec enrollment/PAGE_LIMIT)) (enrollment/label-available? keys label))
+              {:label label})
+      "remove" (when (> (count keys) 1)
+                 (let [matches (filter #(= label (:label %)) keys)]
+                   (when (= 1 (count matches)) (select-keys (first matches) [:id :label]))))
+      nil)))
+
+(defn device-options! [{:keys [conn lock verifier device-challenges] :as broker} purpose label]
+  (locking lock
+    (locking conn
+      (when-let [target (device-target (active-registrations conn verifier) purpose label)]
+        (let [now (now-ms broker)
+              expires (+ now enrollment/LIFETIME_MS)
+              n (when (= "remove" purpose) (get (approval-counts broker) (:id target) 0))
+              challenge (integrity/hash-edn ["isaac-vault/devices/v1" purpose target (:origin verifier)
+                                             (integrity/nonce) expires n])]
+          (swap! device-challenges
+                 (fn [pending]
+                   (into {challenge {:purpose purpose :target target :expires expires :approvals n}}
+                         (take (dec MAX_DEVICE_CHALLENGES))
+                         (sort-by (comp :expires val) > (filter #(< now (:expires (val %))) pending)))))
+          (cond-> (json/read-json (approval/options-json (current-verifier broker) challenge))
+            n (assoc "approvals" n)))))))
+
+(defn- verify-device! [tx {:keys [mac-key verifier] :as broker} pending purpose label challenge proof]
+  (let [{:keys [target expires approvals]} pending
+        same-target? #(= target (device-target (active-registrations tx verifier) purpose label))]
+    (when (and pending (= purpose (:purpose pending)) (= label (:label target))
+               (< (now-ms broker) expires) (same-target?))
+      (let [{:keys [reason credential count] signer :label}
+            (approval/verify (current-verifier broker) challenge proof #(grants/prior-count tx mac-key %))]
+        (when (and (not reason) (< (now-ms broker) expires)
+                   (or (nil? approvals) (<= (get (approval-counts broker) (:id target) 0) approvals)))
+          (grants/advance-counter! tx mac-key credential count)
+          (if (= "remove" purpose)
+            (when-let [registration (some #(when (= (:id target) (:id %)) %) (active-registrations tx verifier))]
+              (retire-key! tx registration signer))
+            signer))))))
+
+(defn confirm-device! [{:keys [conn lock enrollment device-challenges] :as broker} purpose label challenge proof]
+  (locking lock
+    (let [[pending _] (swap-vals! device-challenges dissoc challenge)
+          verify! #(verify-device! % broker (get pending challenge) purpose label challenge proof)]
+      (case purpose
+        "add" (locking conn
+                (when-let [signer (transaction! broker verify!)]
+                  (let [code (integrity/nonce)]
+                    (enrollment/issue-page! enrollment (integrity/hash-edn code) label signer)
+                    {:status "issued" :code code})))
+        "remove" (when (revoke! broker #(transaction! broker verify!)) {:status "removed"})
+        nil))))

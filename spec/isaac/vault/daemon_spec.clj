@@ -1,5 +1,6 @@
 (ns isaac.vault.daemon-spec
-  (:require [isaac.vault.authenticator :as auth]
+  (:require [clojure.string :as str]
+            [isaac.vault.authenticator :as auth]
             [isaac.vault.broker :as broker]
             [isaac.vault.daemon :as sut]
             [isaac.vault.integrity :as integrity]
@@ -47,7 +48,8 @@
   (it "answers request/status on the configured Unix socket, without client operations"
     (with-daemon {} (fn [_ socket]
                    (should= {"error" "unknown request"} (agent-call socket "{\"op\":\"status\",\"id\":\"req-1\"}"))
-                   (should= {"error" "invalid request"} (agent-call socket "{\"op\":\"approve\"}")))))
+                   (doseq [op ["approve" "add-key" "remove-key" "devices"]]
+                     (should= {"error" "invalid request"} (agent-call socket (json/write-json {:op op})))))))
 
   (it "serves the pending list over a loopback-only HTTP listener"
     (with-daemon {}
@@ -71,6 +73,14 @@
                 port (:port local-listener)]
             (should= "127.0.0.1" (.getHostAddress (.getInetAddress bound)))
             (should-not= port (.getPort ^InetSocketAddress (:client-address daemon)))
+            (with-open [peer (Socket. "127.0.0.1" port)]
+              (.setSoTimeout peer 3000)
+              (let [out (.getOutputStream peer)]
+                (.write out (integrity/utf8 (str "POST /devices/options HTTP/1.1\r\nHost: localhost:" port
+                                                "\r\nOrigin: " ORIGIN
+                                                "\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")))
+                (.flush out)
+                (should-start-with "HTTP/1.1 401" (slurp (.getInputStream peer)))))
             (.close daemon)
             (should-throw SocketException
                           (with-open [peer (Socket.)] (.connect peer (InetSocketAddress. "127.0.0.1" (int port)) 1000))))))))
@@ -120,12 +130,23 @@
         (fn [{:keys [broker client-address]} socket]
           (with-open [client (HttpClient/newHttpClient)]
             (let [send! (fn [path origin payload]
-                          (let [url (str "http://" (.getHostString client-address) ":" (.getPort client-address) path)
-                                request (cond-> (HttpRequest/newBuilder (URI. url))
-                                          origin (.header "Origin" origin)
-                                          payload (.POST (HttpRequest$BodyPublishers/ofString (json/write-json payload))))
-                                response (.send client (.build request) (HttpResponse$BodyHandlers/ofString))]
-                            [(.statusCode response) (json/read-json (.body response))]))
+                          (if payload
+                            (with-open [peer (Socket. "127.0.0.1" (.getPort client-address))]
+                              (.setSoTimeout peer 3000)
+                              (let [body (integrity/utf8 (json/write-json payload))
+                                    head (str "POST " path " HTTP/1.1\r\nHost: approval.example:8443\r\nConnection: close\r\n"
+                                              (when origin (str "Origin: " origin "\r\n"))
+                                              "Content-Type: application/json\r\nContent-Length: " (alength body) "\r\n\r\n")
+                                    out (.getOutputStream peer)]
+                                (.write out (integrity/utf8 head))
+                                (.write out body)
+                                (.flush out)
+                                (let [[headers reply] (str/split (slurp (.getInputStream peer)) #"\r\n\r\n" 2)]
+                                  [(parse-long (second (re-find #"HTTP/1.1 ([0-9]+)" headers))) (json/read-json reply)])))
+                            (let [url (str "http://" (.getHostString client-address) ":" (.getPort client-address) path)
+                                  request (.build (HttpRequest/newBuilder (URI. url)))
+                                  response (.send client request (HttpResponse$BodyHandlers/ofString))]
+                              [(.statusCode response) (json/read-json (.body response))])))
                   input {:code code :label "stella"}]
               (should= 403 (first (send! "/register/options" nil input)))
               (should= 403 (first (send! "/register/options" "https://approval.example" input)))

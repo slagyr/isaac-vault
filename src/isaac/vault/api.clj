@@ -1,6 +1,7 @@
 (ns isaac.vault.api
   (:refer-clojure :exclude [agent])
-  (:require [isaac.vault.broker :as broker]
+  (:require [isaac.vault.approval :as approval]
+            [isaac.vault.broker :as broker]
             [isaac.vault.enrollment :as enrollment]
             [isaac.vault.json :as json]
             [isaac.vault.request :as request]
@@ -84,8 +85,24 @@
     (if-not (and (= "POST" method) enrollment (map? body))
       refused
       (if (= path "/register/options")
-        (if-let [options (when (= #{"code" "label"} (set (keys body))) (enrollment/begin! enrollment code label))]
+        (if-let [options (when (#{#{"code" "label"} #{"code"}} (set (keys body)))
+                           (enrollment/begin! enrollment code label))]
           [200 options] refused)
         (if (and (= #{"code" "proof"} (set (keys body))) (map? (get body "proof"))
                  (= "registered" (enrollment/finish! enrollment code (json/write-json (get body "proof")))))
           [200 {:status "registered"}] refused)))))
+
+(def DEVICE_PATHS #{"/devices/options" "/devices/confirm"})
+
+(defn devices [broker method path message]
+  (let [{:strs [purpose label challenge proof] :as body} (parse message)
+        fields (set (keys body))
+        result (when (and (= "POST" method) (approval/label? label) (#{"add" "remove"} purpose))
+                 (case path
+                   "/devices/options" (when (= #{"purpose" "label"} fields)
+                                        (broker/device-options! broker purpose label))
+                   "/devices/confirm" (when (and (= #{"purpose" "label" "challenge" "proof"} fields)
+                                                  (string? challenge) (re-matches #"[A-Za-z0-9_-]{43}" challenge)
+                                                  (map? proof))
+                                         (broker/confirm-device! broker purpose label challenge (json/write-json proof)))))]
+    (if result [200 result] (client-result "refused"))))

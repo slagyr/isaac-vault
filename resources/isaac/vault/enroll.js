@@ -20,7 +20,7 @@ form.addEventListener('submit', async event => {
   codeInput.value = '';
   try {
     const label = document.querySelector('#label').value;
-    const options = await post('/register/options', {code, label});
+    const options = await post('/register/options', label ? {code, label} : {code});
     const publicKey = PublicKeyCredential.parseCreationOptionsFromJSON(options.publicKey);
     const credential = await navigator.credentials.create({publicKey});
     const result = await post('/register', {code, proof: credential.toJSON()});

@@ -42,12 +42,15 @@
       (.signatureCount count)
       .build))
 
+(defn label? [label]
+  (and (string? label) (boolean (re-matches #"[a-zA-Z0-9_-]{1,64}" label))))
+
 (defn verifier [origin registrations]
   (when-not (https-origin? origin) (throw (ex-info "invalid approval origin" {})))
   (let [entries (into {} (map (juxt (comp bytes-url :id) identity)) registrations)]
     (when-not (= (count entries) (count registrations)) (throw (ex-info "duplicate credential" {})))
     (doseq [{:keys [label] :as reg} registrations]
-      (when-not (and (string? label) (re-matches #"[a-zA-Z0-9_-]{1,64}" label))
+      (when-not (label? label)
         (throw (ex-info "invalid credential label" {})))
       (.getParsedPublicKey ^RegisteredCredential (registered reg 0)))
     {:origin origin :rp-id (.getHost (URI. origin)) :entries entries}))

@@ -97,7 +97,12 @@ progress::-moz-progress-bar { background: var(--go); }
 .forever { display: block; height: 6px; border-radius: 3px; background: var(--go); margin-bottom: 6px; }
 .confirm { display: flex; gap: 8px; }
 .confirm button { flex: 1; min-height: 48px; font-size: 16px; }
-.device { display: flex; align-items: center; gap: 12px; }
+.device-confirm { margin-top: 14px; }
+.device-confirm p { margin-bottom: 8px; }
+.transfer { margin-top: 12px; overflow-wrap: anywhere; }
+.transfer code { display: inline-block; margin-top: 8px; user-select: all; }
+.facts input:not([type=radio]) { display: block; width: 100%; min-height: 44px; font: inherit; }
+.device-confirm [data-keep-device] { flex: 0 0 auto; }
 .device .tag-head { flex: 1; }
 .add { width: 100%; margin-top: 16px; }
 .log { background: var(--tag); border: 1px solid var(--line); border-radius: 14px; }

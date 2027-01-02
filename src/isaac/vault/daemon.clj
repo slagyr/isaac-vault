@@ -76,7 +76,7 @@
           fields (set (keys body))]
       (cond
         (and (= #{"op" "code-hash"} fields) (= "add-key" op))
-        {:status (enrollment/issue-backup! (:enrollment broker) code-hash)}
+        (enrollment/backup-result! (when (:setup-enrollment? broker) (:enrollment broker)) code-hash)
 
         (and (= #{"op" "id"} fields) (= "revoke-key" op) (admin/key-id? id))
         {:ok (boolean (broker/revoke-key! broker id))}
@@ -128,15 +128,20 @@
   [403 {:status "refused"}])
 
 (defn- client-reply [broker approval-origin method path hosts origins read-proof!]
-  (let [same-origin-post? (and (= "POST" method) (or (.startsWith path "/end/") (.startsWith path "/challenge/")))
-        registration? (and (:enrollment broker) (api/REGISTER_PATHS path))]
-    (if (or (and (or same-origin-post? registration? (seq origins)) (not= [approval-origin] (vec origins)))
+  (let [registration? (api/REGISTER_PATHS path)
+        devices? (api/DEVICE_PATHS path)
+        same-origin-post? (and (= "POST" method)
+                               (or registration? devices? (.startsWith path "/end/") (.startsWith path "/challenge/")))]
+    (if (or (and (or same-origin-post? (seq origins)) (not= [approval-origin] (vec origins)))
             (and same-origin-post? (not= [(.getAuthority (URI. approval-origin))] (vec hosts))))
       (refuse-origin! broker method path)
       (try
-        (let [proof (when (and (= method "POST") (or registration? (.startsWith path "/approve/") (.startsWith path "/challenge/")))
+        (let [proof (when (and (= method "POST") (or registration? devices? (.startsWith path "/approve/")
+                                                                                (.startsWith path "/challenge/")))
                       (read-proof!))]
-          (if registration? (api/registration broker method path proof) (api/client broker method path proof)))
+          (cond registration? (api/registration broker method path proof)
+                devices? (api/devices broker method path proof)
+                :else (api/client broker method path proof)))
         (catch Exception _ [400 api/INVALID])))))
 
 (defn enrollment-page

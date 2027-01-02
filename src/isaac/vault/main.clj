@@ -74,7 +74,7 @@
     {:root? macos/root? :terminal? #(boolean @tty)
      :terminal-line! #(doto (.writer ^java.io.Console @tty) (.println ^String %) .flush)
      :revoke! revoke!
-     :issue-code! #(get (socket-call! admin-socket {:op "add-key" :code-hash %}) "status")
+     :issue-code! #(socket-call! admin-socket {:op "add-key" :code-hash %})
      :read-passphrase! #(.readPassword ^java.io.Console @tty ^String % (object-array 0))
      :pending! #(socket-call! terminal-socket {:op "pending" :id %})
      :approve! (fn [id secret]

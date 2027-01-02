@@ -78,7 +78,7 @@
         (should= 200 status)
         (should= (second (get! "GET" "/approved" HOST)) headers)
         (should-contain "href=\"/activity\" aria-current=\"page\"" html)
-        (should-not-contain "href=\"/devices\"" html)
+        (should-contain "href=\"/devices\"" html)
         (doseq [headers [{} {"Host" ["other.example"]} {"Host" ["approve.example:8443" "approve.example:8443"]}
                          (assoc HOST "Origin" ["null"]) (assoc HOST "Origin" [ORIGIN ORIGIN])]]
           (should= 404 (first (get! "GET" "/activity" headers))))

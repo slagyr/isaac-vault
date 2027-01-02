@@ -12,6 +12,7 @@
             [isaac.vault.browser :as browser]
             [isaac.vault.daemon :as daemon]
             [isaac.vault.client.module :as module]
+            [isaac.vault.integrity :as integrity]
             [isaac.vault.json :as json]
             [isaac.vault.length :as length]
             [isaac.vault.main :as cli]
@@ -58,9 +59,35 @@
                         (cond-> {:tier (keyword tier) :pin (g/get-in [:vault site :origin]) :ref site}
                           (not-empty lease) (assoc :lease-seconds (lease-seconds lease)))]))))
 
+(def DEVICE_FIXTURE_CODE "fixture-devices-setup")
+
+(defn- devices-feature? []
+  (str/ends-with? (:source g/*step-context*) "devices.feature"))
+
+(declare client-call)
+
+(defn register-device! [label code supplied-label]
+  (let [origin (g/get :origin)
+        post! (fn [path body] (json/read-json (last (client-call origin "POST" path (json/write-json body)))))
+        options (post! "/register/options" (cond-> {:code code} supplied-label (assoc :label supplied-label)))]
+    (if-let [public-key (get options "publicKey")]
+      (let [key (auth/create label)
+            proof (json/read-json (auth/attestation key public-key origin))
+            status (get (post! "/register" {:code code :proof proof}) "status")]
+        (when (= "registered" status)
+          (g/assoc-in! [:keys label] (assoc-in key [:registration :user-handle] (get-in public-key ["user" "id"]))))
+        status)
+      (get options "status"))))
+
 (defn register! [label]
   (cond
     (g/get :fake) (setup-helpers/seed-key! label)
+    (and (devices-feature?) (g/get :broker))
+    (let [code (integrity/nonce)
+          result (daemon/admin-reply (g/get :broker) nil (json/write-json {:op "add-key" :code-hash (integrity/hash-edn code)}))]
+      (when-not (and (= "issued" (:status result)) (= "registered" (register-device! label code label)))
+        (throw (ex-info "Could not register fixture device" {}))))
+    (devices-feature?) (g/assoc! :initial-device label)
     :else (g/assoc-in! [:keys label] (auth/create label))))
 
 (defn- browser [redirects fills]
@@ -96,6 +123,8 @@
                           :mac-key (byte-array 32)
                           :executor (if real? (browser-fixture/executor working) (browser redirects fills))
                           :issue-handle! #(str "s-" (swap! seqno inc))}
+                         (when (g/get :initial-device)
+                           {:enrollment {:code-hash (integrity/hash-edn DEVICE_FIXTURE_CODE) :expires Long/MAX_VALUE}})
                          (when calls? {:call-transport calls?})
                          (when-let [local (g/get :local-address)] {:local-address local})
                          (when (or real? calls?) {:socket-path (str (.resolve working "a.sock"))
@@ -103,7 +132,11 @@
   (let [opts (g/get :options)]
     (if (:socket-path opts)
       (let [daemon (daemon/start! opts)] (g/assoc! :daemon daemon :broker (:broker daemon)))
-      (g/assoc! :broker (broker/open! opts)))))
+      (g/assoc! :broker (broker/open! opts)))
+    (when-let [label (g/get :initial-device)]
+      (when-not (= "registered" (register-device! label DEVICE_FIXTURE_CODE label))
+        (throw (ex-info "Could not register initial fixture device" {})))
+      (g/dissoc! :initial-device))))
 
 (defn stop! []
   (when-let [service (or (g/get :daemon) (g/get :broker))]
@@ -170,7 +203,7 @@
 (defn command-output [value]
   (g/should (str/includes? (str/join "\n" (g/get-in [:command-result :lines])) value)))
 
-(defn- client-call [origin method path proof]
+(defn client-call [origin method path proof]
   (let [headers {"Host" [(.getAuthority (java.net.URI. origin))] "Origin" [origin]}]
     (daemon/client-response (g/get :broker) (g/get :origin) method path headers (constantly proof))))
 
@@ -261,7 +294,7 @@
   (doseq [{:keys [header value]} (records table)]
     (g/should= value (get (second (g/get :page)) header))))
 
-(defn- test-proof [label id change]
+(defn test-proof [label id change]
   (let [row (get @(:requests (g/get :broker)) id)
         key (or (g/get-in [:keys label]) (auth/create label))]
     (auth/assertion key (approval/challenge (merge (assoc row :length (:requested-length row)) (dissoc change :client-origin)))

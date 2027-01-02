@@ -145,12 +145,16 @@ for (const engine of [chromium, webkit]) {
   });
 }
 
+async function virtualPasskey(context, page) {
+  const cdp = await context.newCDPSession(page);
+  await cdp.send('WebAuthn.enable');
+  await cdp.send('WebAuthn.addVirtualAuthenticator', {options: {protocol: 'ctap2', transport: 'internal',
+    hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true}});
+}
+
 test('Chromium enrolls a virtual passkey, approves with it, and denies a separate request', async () => {
   await withBrowser(chromium, async (context, page) => {
-    const cdp = await context.newCDPSession(page);
-    await cdp.send('WebAuthn.enable');
-    await cdp.send('WebAuthn.addVirtualAuthenticator', {options: {protocol: 'ctap2', transport: 'internal',
-      hasResidentKey: true, hasUserVerification: true, isUserVerified: true, automaticPresenceSimulation: true}});
+    await virtualPasskey(context, page);
 
     await page.goto(`${origin}/enroll`);
     await page.locator('#label').fill('chromium-fixture');
@@ -160,7 +164,7 @@ test('Chromium enrolls a virtual passkey, approves with it, and denies a separat
 
     await page.goto(origin);
     assert.equal(await page.title(), 'Waiting · Marigold vault');
-    assert.deepEqual(await page.getByRole('navigation').getByRole('link').allTextContents(), ['5Waiting', 'Approved', 'Activity']);
+    assert.deepEqual(await page.getByRole('navigation').getByRole('link').allTextContents(), ['5Waiting', 'Approved', 'Activity', 'Devices']);
     await capture(page, 'chromium', 'waiting');
     await page.clock.install();
     await page.getByRole('link', {name: /garden-log/}).click();
@@ -186,11 +190,56 @@ test('Chromium enrolls a virtual passkey, approves with it, and denies a separat
     assert.equal(page.url(), `${origin}/approval/${ids[1]}`);
     await postFromPage(page, '#deny', `/deny/${ids[1]}`, 200);
     await statusIs(page, 'Request denied.');
+    await exerciseDevices(context, page);
     const {requests} = await snapshot();
     assert.equal(requests[0].status, 'approved');
     assert.equal(requests[1].status, 'denied');
   });
 });
+
+async function exerciseDevices(context, page) {
+  await page.setViewportSize({width: 320, height: 760});
+  await page.getByRole('link', {name: 'Devices', exact: true}).click();
+  assert.equal(await page.title(), 'Devices · Marigold vault');
+  await page.getByText(/^Last approved /).waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+  await page.getByLabel('Device name').fill('spare-tablet');
+  await postFromPage(page, '#add-device button', '/devices/confirm', 200);
+  await statusIs(page, 'Registration code ready.');
+  const code = await page.locator('#registration-code').textContent();
+  assert.ok(code.length >= 14, 'Expected a transferable registration code');
+  assert.ok(!page.url().includes(code), 'The code must stay off the URL');
+
+  const other = await context.browser().newContext({ignoreHTTPSErrors: true, viewport: {width: 320, height: 760}});
+  other.setDefaultTimeout(ACTION_TIMEOUT);
+  try {
+    const tablet = await other.newPage();
+    await virtualPasskey(other, tablet);
+    const enrollment = await page.getByRole('link', {name: /registration page/}).getAttribute('href');
+    assert.equal(enrollment, '/enroll');
+    await tablet.goto(new URL(enrollment, origin).href);
+    await tablet.getByLabel('Registration code').fill(code);
+    await postFromPage(tablet, '#enroll button', '/register', 200);
+    await statusIs(tablet, 'Passkey registered.');
+    await tablet.getByRole('link', {name: 'Devices', exact: true}).click();
+    const remove = tablet.getByRole('button', {name: 'Remove spare-tablet'});
+    await remove.press('Enter');
+    const group = tablet.getByRole('group', {name: 'Confirm removal of spare-tablet'});
+    await group.getByText('Removing this device ends 0 approvals.').waitFor();
+    await group.getByRole('button', {name: 'Keep'}).press('Escape');
+    assert.equal(await remove.evaluate(node => document.activeElement === node), true);
+    await remove.press('Enter');
+    await postFromPage(tablet, () => group.getByRole('button', {name: 'Confirm with passkey'}).click(),
+      '/devices/confirm', 200);
+    await tablet.getByText('spare-tablet', {exact: true}).waitFor({state: 'detached'});
+    assert.equal(await tablet.evaluate(() => document.documentElement.scrollWidth), 320);
+    const {audit} = await snapshot();
+    assert.ok(audit.some(row => row.event === ':key/registered' && row.key === 'spare-tablet' && row.by === 'chromium-fixture'));
+    assert.ok(audit.some(row => row.event === ':key/revoked' && row.key === 'spare-tablet' && row.by === 'spare-tablet'));
+  } finally {
+    await other.close();
+  }
+}
 
 test('WebKit submits Deny from the real approval page', async () => {
   await withBrowser(webkit, async (context, page) => {
@@ -276,7 +325,7 @@ test('WebKit shows the live approval and ends it after keyboard confirmation', a
     await page.reload();
     await page.getByText('No agent can use anything', {exact: true}).waitFor();
     const tabs = page.getByRole('navigation', {name: 'Vault'});
-    assert.equal(await tabs.getByRole('link', {name: 'Devices'}).count(), 0);
+    assert.equal(await tabs.getByRole('link', {name: 'Devices'}).count(), 1);
     await tabs.getByRole('link', {name: 'Activity', exact: true}).click({timeout: ACTION_TIMEOUT});
     assert.equal(new URL(page.url()).pathname, '/activity');
     assert.equal(await tabs.getByRole('link', {name: 'Activity', exact: true}).getAttribute('aria-current'), 'page');

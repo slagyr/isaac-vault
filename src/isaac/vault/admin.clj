@@ -17,9 +17,13 @@
   (try
     (if-not (and (root?) (terminal?))
       {:exit 1 :lines ["add-key requires a root terminal"]}
-      (let [code (integrity/nonce)]
-        (case (issue-code! (integrity/hash-edn code))
-          "full" {:exit 1 :lines ["two keys are registered; revoke one first"]}
+      (let [code (integrity/nonce)
+            result (issue-code! (integrity/hash-edn code))
+            status (if (map? result) (get result "status") result)
+            active (when (map? result) (get result "active"))]
+        (case status
+          "full" {:exit 1 :lines [(str (if (and (integer? active) (> active 2)) active "two")
+                                      " keys are registered; revoke one first")]}
           "issued" (do (terminal-line! (str "One-time passkey registration code: " code))
                        {:exit 0 :lines []})
           {:exit 1 :lines ["backup key enrollment unavailable"]})))

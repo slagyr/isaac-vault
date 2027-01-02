@@ -164,9 +164,9 @@
   (let [counts (store/grant-uses-today tx now)]
     (into []
           (keep (fn [{:keys [id action site state] :as row}]
-                  (when-let [{:keys [envelope granted-at expires-at]} (authenticated-grant key verifier row)]
+                  (when-let [{:keys [envelope granted-at expires-at credential]} (authenticated-grant key verifier row)]
                     (let [ends (if (= "spent" state) (get in-use id 0) expires-at)]
                       (when (and (= (get policy [action site]) (:policy envelope)) (<= granted-at now) (< now ends))
-                        {:id id :action action :site site :granted-at granted-at :expires-at ends
+                        {:id id :action action :site site :granted-at granted-at :expires-at ends :credential credential
                          :tier (:tier (effective envelope)) :uses (get counts id 0)})))))
           (store/query tx ["SELECT * FROM grants WHERE state IN ('active','spent') ORDER BY rowid DESC"]))))
