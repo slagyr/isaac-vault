@@ -391,13 +391,19 @@ this listener behind a relay or expose it to another host.
 Local streaming requires a site's explicit `:allowed-calls`. It uses the same
 approval and per-site rate limit as `vault__call`. A `403` with `approval
 needed` and a request `id` means nothing was sent; submit again yourself after
-approval. `401` means the pass was missing or wrong; repeated failures get
-`429`. `503` means the stream slots or shared upload budget are exhausted;
-no request was sent. The listener rejects browser
-`Origin` requests, nonlocal `Host` values, upgrades and ambiguous framing. It
-forwards `Content-Type`, `Accept`, and only optional headers named under the
-site's `:forward-headers` vector (for example `["X-Format-Version"]`). It does
-not forward cookies. Response headers are limited to `Content-Type` and
+approval. The approval page shows the configured pass name under “Asked by”;
+this label is informational and does not change what the approval covers.
+`401` means the pass was missing or wrong; repeated failures get `429`.
+`503` means the stream slots or shared upload budget are exhausted; no request
+was sent. The listener rejects browser `Origin` requests, nonlocal `Host`
+values, and ambiguous framing. It ignores a single `Upgrade: h2c` offer
+(case-insensitive), such as the one Java's default HTTP client sends, and
+responds in HTTP/1.1 without switching protocols. Other upgrade requests are
+refused. It forwards `Content-Type`, `Accept`, and only optional headers named
+under the site's `:forward-headers` vector (for example `["X-Format-Version"]`).
+Caller-supplied `Upgrade`, `Connection`, `HTTP2-Settings`, headers named by
+`Connection`, and cookies are never forwarded, so the site cannot act on the
+caller's upgrade offer. Response headers are limited to `Content-Type` and
 `Retry-After`, apart from the listener's own HTTP framing.
 
 Answers are streamed without a size cap; known forms of the key are blanked

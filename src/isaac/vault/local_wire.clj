@@ -39,12 +39,17 @@
 (defn connection-fields [headers]
   (into #{} (map (comp str/lower-case str/trim)) (mapcat #(str/split % #"," -1) (get headers "connection"))))
 
+(defn- unsupported-upgrade? [headers]
+  (if-let [offers (get headers "upgrade")]
+    ;; Ignore exactly one h2c offer. The listener never switches protocols.
+    (not= ["h2c"] (mapv str/lower-case offers))
+    (contains? (connection-fields headers) "upgrade")))
+
 (defn body-length [headers maximum]
   (let [length (get headers "content-length")
         transfer (get headers "transfer-encoding")
         encodings (get headers "content-encoding")]
-    (when (or (contains? headers "expect") (contains? headers "upgrade")
-              (contains? (connection-fields headers) "upgrade")
+    (when (or (contains? headers "expect") (unsupported-upgrade? headers)
               (and encodings (not= ["identity"] (mapv str/lower-case encodings)))
               (and transfer (or length (not= ["chunked"] (mapv str/lower-case transfer))))
               (and length (not (and (= 1 (count length)) (re-matches #"[0-9]{1,10}" (first length))))))

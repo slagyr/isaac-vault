@@ -66,7 +66,7 @@
     (with-open [broker (sut/open! @options)]
       (let [verifications (atom 0)
             verify approval/verify
-            reserve #(sut/prepare-stream! broker "orchard" {:method "PATCH" :path "/v1/tasks"})]
+            reserve #(sut/prepare-stream! broker "orchard" {:method "PATCH" :path "/v1/tasks"} "runner")]
         (invoke! broker {})
         (with-redefs [approval/verify (fn [& args] (swap! verifications inc) (apply verify args))]
           (should= "approved" (approve! broker @phone "req-1"))

@@ -43,7 +43,8 @@
                 (when (pos? more) [:li (str "and " more " more")])])
              "Make API calls")))
 
-(defn- request-data [now {:keys [id action params policy expires created-at requested-length crew] :as row}]
+(defn- request-data
+  [now {:keys [id action params policy expires created-at requested-length crew local-pass-name] :as row}]
   (let [default (length/default-option policy)
         age (- now created-at)
         remaining (- expires now)
@@ -52,7 +53,7 @@
     {:id id :action action :site (:site params) :summary (request/summary row)
      :address (.getAuthority (URI. (:pin policy))) :may (may-do action params policy)
      :left (brief remaining) :remaining remaining :age age :asked (if (< age 60000) "just now" (str (brief age) " ago"))
-     :by (or crew "An agent") :reported? (some? crew)
+     :by (or local-pass-name crew "An agent") :reported? (some? crew)
      :length (or requested-length default) :length-label (label (or requested-length default))
      :choices (cond-> (vec choices) (= "policy" default) (conj [default (label default)]))
      :until (case (:tier (length/effective-policy policy (:length row)))

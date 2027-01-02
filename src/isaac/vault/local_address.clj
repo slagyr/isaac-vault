@@ -57,11 +57,11 @@
     (wire/reject! 403 "call not allowed")))
 
 (defn- forwarded [policy headers pass]
-  (let [connection-fields (wire/connection-fields headers)]
+  (let [excluded (into #{"connection" "upgrade" "http2-settings"} (wire/connection-fields headers))]
     (into {} (keep (fn [name]
                      (let [field (str/lower-case name)
                            values (get headers field)]
-                       (when (and (not (connection-fields field)) (seq values)
+                       (when (and (not (excluded field)) (seq values)
                                   (not-any? #(str/includes? % pass) values))
                          [name values]))))
           (concat ["Content-Type" "Accept"] (:forward-headers policy)))))
@@ -138,7 +138,8 @@
   (let [pass-blank (when pass (call-http/redactor pass))]
     (fn [text] (when text (cond->> text blank (call-http/scrub blank) pass-blank (call-http/scrub pass-blank))))))
 
-(defn- relay! [{:keys [broker workers] :as server} socket in out state touch! expired-at route headers pass staged audit]
+(defn- relay! [{:keys [broker workers] :as server} socket in out state touch! expired-at route headers
+               {:keys [pass pass-name]} staged audit]
   (let [{:keys [site method rest]} route
         target (call/prepare-target method rest)
         stop #(stop! state socket)
@@ -147,7 +148,7 @@
                  (vswap! audit assoc :code code :started? true)
                  (vswap! audit assoc :bytes (wire/write-error! out code error id)))
         {:keys [reply intent grant key discard-key! key-live? generation] :as prepared}
-        (broker/prepare-stream! broker site target)]
+        (broker/prepare-stream! broker site target pass-name)]
     (if reply (broker-error! reply! reply)
         (let [settings (:policy intent)
               outbound (assoc (merge target staged) :headers (forwarded settings headers pass))
@@ -207,10 +208,10 @@
             {:keys [site method rest] :as route} (route request)
             policy (get (:policy broker) ["call" site])
             pass (pass-value headers (some-> (:header policy) str/lower-case))
-            name (match-pass passes pass)]
-        (when-not name
+            pass-name (match-pass passes pass)]
+        (when-not pass-name
           (if (too-many-failures? failures) (wire/reject! 429 "rate limited") (wire/reject! 401 "wrong pass")))
-        (vswap! audit assoc :pass name :pass-value pass)
+        (vswap! audit assoc :pass pass-name :pass-value pass)
         (verify-head! port headers)
         (when (some (wire/connection-fields headers) ["host" "authorization" (some-> (:header policy) str/lower-case)])
           (wire/reject! 403 "call not allowed"))
@@ -227,7 +228,8 @@
             (try
               (touch!)
               (let [body (wire/read-body! in length maximum upload-block reserve! touch!)]
-                (relay! server socket in out state touch! expires route headers pass body audit))
+                (relay! server socket in out state touch! expires route headers
+                        {:pass pass :pass-name pass-name} body audit))
               (finally
                 (.release upload-budget (int @reserved))
                 (.release slots))))))

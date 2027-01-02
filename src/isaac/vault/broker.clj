@@ -342,8 +342,9 @@
               (vals @(:requests broker))))))
 
 (defn- ask-call! [{:keys [requests] :as broker} intent now]
-  (let [{:keys [policy params requested-length crew]} intent]
+  (let [{:keys [policy params requested-length crew local-pass-name]} intent]
     (if-let [existing (some #(when (and (= "call" (:action %)) (= params (:params %)) (= policy (:policy %))
+                                       (= local-pass-name (:local-pass-name %))
                                        (or (nil? requested-length) (= requested-length (:requested-length %)))
                                        (or (nil? crew) (= crew (:crew %))) (pending? now %)) %)
                             (vals @requests))]
@@ -441,11 +442,12 @@
                 (or reply (send-call! broker intent prepared grant)))
               (finally (.release call-slots))))))
 
-(defn prepare-stream! [{:keys [policy secret-cache] :as broker} site target]
+(defn prepare-stream! [{:keys [policy secret-cache] :as broker} site target pass-name]
   (let [settings (get policy ["call" site])]
     (if-not (and (:allowed-calls settings) (not (:error target)) (call/allowed? settings target))
       {:reply {:error "call not allowed"}}
-      (let [intent {:action "call" :params {:site site} :policy settings}
+      ;; This is display metadata, not part of :params or the grant scope.
+      (let [intent {:action "call" :params {:site site} :policy settings :local-pass-name pass-name}
             {:keys [grant reply]} (reserve-call! broker intent)]
         (if reply {:reply reply}
             (let [field [(:ref settings) :key]
