@@ -334,17 +334,24 @@
     (do (swap! notice-history notice/remember now row)
         (assoc row :noticed-at now))))
 
+(defn- quiet-notice! [requests row]
+  (when (:noticed-at row)
+    (swap! requests update (:id row) dissoc :noticed-at)))
+
 (defn- approval-notice! [{:keys [requests notice-history] :as broker} now row]
-  (if-let [oldest (first (sort-by notice/request-number (matching-pending broker now row)))]
-    (let [noticed-at (or (:noticed-at oldest) now)]
-      (swap! notice-history notice/remember noticed-at oldest)
-      (swap! requests assoc-in [(:id oldest) :noticed-at] noticed-at))
-    (swap! notice-history notice/clear row)))
+  (let [[oldest & others] (sort-by notice/request-number (matching-pending broker now row))]
+    (if oldest
+      (when-not (:noticed-at oldest)
+        ;; Promoting a repeat starts a new window. Reusing a grant for an already
+        ;; loud request does not keep extending that request's notification window.
+        (doseq [other others] (quiet-notice! requests other))
+        (swap! notice-history notice/remember now oldest)
+        (swap! requests assoc-in [(:id oldest) :noticed-at] now))
+      (swap! notice-history notice/clear row))))
 
 (defn- denial-notice! [{:keys [requests notice-history] :as broker} now row]
   (swap! notice-history notice/remember now row)
-  (when-let [lead (some #(when (:noticed-at %) %) (matching-pending broker now row))]
-    (swap! requests update (:id lead) dissoc :noticed-at)))
+  (doseq [waiting (matching-pending broker now row)] (quiet-notice! requests waiting)))
 
 (defn- create! [{:keys [requests limits recent lock] :as broker} {:keys [action] :as intent} policy]
   (locking lock

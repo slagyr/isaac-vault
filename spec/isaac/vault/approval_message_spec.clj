@@ -148,6 +148,18 @@
       (should= "denied" (broker/deny! service (:id denied)))
       (should= [true true] (mapv #(quiet? service %) [lead waiting]))))
 
+  (it "moves the notification to the oldest waiting request when approval leaves a newer one loud"
+    (let [service @approving-service]
+      (login! service "scrapper")
+      (advance! @clock 3599)
+      (let [oldest (login! service "runner")]
+        (advance! @clock 1)
+        (let [newer (login! service "batch")
+              terminal (login! service "helper")]
+          (should= [true false true] (mapv #(quiet? service %) [oldest newer terminal]))
+          (should= "approved" (broker/approve-terminal! service (:id terminal) (constantly true)))
+          (should= [false true] (mapv #(quiet? service %) [oldest newer]))))))
+
   (it "promotes only the oldest waiting request after a passkey approval, even across a digit boundary"
     (let [service @approving-service]
       (dotimes [_ 7] (broker/deny! service (:id (checkout! service 100))) (advance! @clock 60))
