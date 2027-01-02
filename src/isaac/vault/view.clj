@@ -186,7 +186,7 @@
                 [:span {:class "by"} (str/join " · " (remove nil? [detail by (when times (str times " times"))]))])]
              [:time time]])]]))))
 
-(defn devices-page [{:keys [devices product?] :as page}]
+(defn devices-page [{:keys [devices product? enrollment-address] :as page}]
   (document (assoc page :tab :devices :title "Devices" :script (when product? "/devices.js"))
     [:h1 "Devices"]
     (when (empty? devices) (empty-state :devices "No devices are registered"))
@@ -222,7 +222,7 @@
                                          :pattern "[A-Za-z0-9_\\-]+"}]]]
         [:button {:type "submit" :class "approve"} "Confirm with passkey"]]
        [:div {:id "device-code" :class "tag transfer" :hidden true}
-        [:p "On the new device, open " [:a {:href "/enroll"} "this vault’s registration page (/enroll)"]
+        [:p "On the new device, open " [:strong enrollment-address]
          " and enter this one-time code within five minutes:"]
         [:p [:code {:id "registration-code"}]]]]
       (<= 10 (count devices)) [:p {:class "notice"} "Ten devices are registered. Remove one before adding another."])))

@@ -67,6 +67,16 @@
             options (sut/begin! @ceremony CODE "stella-phone")]
         (sut/finish! @ceremony CODE (proof phone options))))
 
+    (it "asks for a device name only after accepting the exact terminal code"
+      (let [code "012a-Bcde_fGh"
+            key (auth/create "spare")]
+        (should= "issued" (sut/issue-backup! @ceremony (integrity/hash-edn code)))
+        (should-be-nil (sut/begin! @ceremony "012A-BCDE_FGH" nil))
+        (should= {"status" "name-required"} (sut/begin! @ceremony code nil))
+        (let [attestation (proof key (sut/begin! @ceremony code "spare"))]
+          (should= "refused" (sut/finish! @ceremony " 012a-Bcde_fGh " attestation))
+          (should= "registered" (sut/finish! @ceremony code attestation)))))
+
     (it "invalidates both an unused code and the options it already issued"
       (should= "issued" (sut/issue-backup! @ceremony (integrity/hash-edn BACKUP)))
       (let [old-proof (proof @tablet (sut/begin! @ceremony BACKUP "stella-tablet"))]

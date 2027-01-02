@@ -1,5 +1,6 @@
 (ns isaac.vault.devices-spec
-  (:require [isaac.vault.authenticator :as auth]
+  (:require [clojure.string :as str]
+            [isaac.vault.authenticator :as auth]
             [isaac.vault.broker :as broker]
             [isaac.vault.daemon :as daemon]
             [isaac.vault.enrollment :as enrollment]
@@ -88,14 +89,25 @@
     (let [code (add! @service "tablet" @phone)
           key (auth/create "different-name")
           ceremony (:ceremony (:registration-ceremony @service))]
-      (should (<= 10 (alength (integrity/decode code))))
-      (should= (integrity/hash-edn code) (:code-hash @ceremony))
-      (should-not-contain code (pr-str @ceremony))
-      (let [proof (registration @service code "different-name" key)]
+      (should (re-matches #"(?:[0-9A-HJKMNP-TV-Z]{4}-){3}[0-9A-HJKMNP-TV-Z]{4}" code))
+      (let [compact (str/replace code "-" "")]
+        (should= (integrity/hash-edn compact) (:code-hash @ceremony))
+        (should-not-contain compact (pr-str @ceremony)))
+      (let [typed (str " " (str/replace (str/lower-case code) "-" " ") " ")
+            proof (registration @service typed "different-name" key)]
         (should= "registered" (enrollment/finish! (:registration-ceremony @service) code proof))
         (should= #{"phone" "tablet"} (set (map :label (store/active-keys (:conn @service)))))
         (should= {:event :key/registered :key "tablet" :by "phone" :time (str START)}
                  (last (store/audit-events (:conn @service)))))))
+
+  (it "reads O as zero and I or L as one at both registration steps"
+    (let [enrollment (:registration-ceremony @service)
+          code (with-redefs [enrollment/-new-page-code (constantly "011A23456789BCDE")]
+                 (add! @service "tablet" @phone))
+          proof (registration @service "oilA-2345 6789 bcde" nil (auth/create "tablet"))]
+      (should= "011A-2345-6789-BCDE" code)
+      (should proof)
+      (should= "registered" (enrollment/finish! enrollment "oLiA23456789bcde" proof))))
 
   (it "does not replay a signed answer even when the authenticator has a zero counter"
     (let [challenge (get-in (options! @service "add" "tablet") ["publicKey" "challenge"])
@@ -155,6 +167,69 @@
         (should= "registered" (enrollment/finish! (:registration-ceremony @service) code proof)))
       (should= 403 (first (confirm! @service before)))
       (should= 2 (count (store/active-keys (:conn @service))))))
+
+  (it "voids pending registration options when their issuing device is removed on the page"
+    (let [[tablet] (seed! @service "tablet")
+          code (add! @service "spare" tablet)
+          proof (registration @service code nil (auth/create "spare"))
+          enrollment (:registration-ceremony @service)]
+      (should proof)
+      (should= 200 (first (confirm! @service (answer (options! @service "remove" "tablet") "remove" "tablet" @phone))))
+      (should-be-nil @(:ceremony enrollment))
+      (should= "refused" (enrollment/finish! enrollment code proof))))
+
+  (it "voids a page code when root removes the issuing device"
+    (let [[tablet] (seed! @service "tablet")
+          code (add! @service "spare" tablet)
+          enrollment (:registration-ceremony @service)]
+      (should= {:ok true} (daemon/admin-reply @service nil (json/write-json {:op "revoke-key" :id "tablet"})))
+      (should-be-nil @(:ceremony enrollment))
+      (should-be-nil (enrollment/begin! enrollment code nil))))
+
+  (it "keeps a code issued by a device that remains active"
+    (seed! @service "tablet")
+    (let [code (add! @service "spare" @phone)
+          proof (registration @service code nil (auth/create "spare"))]
+      (should (broker/revoke-key! @service "tablet"))
+      (should= "registered" (enrollment/finish! (:registration-ceremony @service) code proof))))
+
+  (it "rechecks the issuer's credential inside registration even if its label was reused"
+    (let [[tablet] (seed! @service "tablet")
+          code (add! @service "spare" tablet)
+          proof (registration @service code nil (auth/create "spare"))
+          replacement (:registration (auth/create "tablet"))
+          transaction! store/transaction!]
+      (should proof)
+      ;; Model a committed store change after verification but before the registration transaction starts.
+      (with-redefs [store/transaction! (fn [conn witness! clock register!]
+                                        (transaction! conn nil clock
+                                          (fn [tx]
+                                            (store/revoke-key! tx (get-in tablet [:registration :id]))
+                                            (store/enroll-key! tx replacement 10)))
+                                        (transaction! conn witness! clock register!))]
+        (should= "refused" (enrollment/finish! (:registration-ceremony @service) code proof)))
+      (should= #{(:id replacement) (get-in @phone [:registration :id])}
+               (set (map :id (store/active-keys (:conn @service)))))))
+
+  (it "never registers a racing enrollment after its issuer's removal"
+    (let [[tablet] (seed! @service "tablet")
+          code (add! @service "spare" tablet)
+          proof (registration @service code nil (auth/create "spare"))
+          [removed result] (race #(broker/revoke-key! @service "tablet")
+                                 #(enrollment/finish! (:registration-ceremony @service) code proof))
+          events (mapv :event (store/audit-events (:conn @service)))]
+      (should= true removed)
+      (should= (case result
+                 "registered" [:key/registered :key/revoked]
+                 "refused" [:key/revoked])
+               events)))
+
+  (it "expires a page code at five minutes even when its registration options are ready"
+    (let [code (add! @service "spare" @phone)
+          proof (registration @service code nil (auth/create "spare"))]
+      (should proof)
+      (swap! @now #(.plusSeconds ^Instant % 300))
+      (should= "refused" (enrollment/finish! (:registration-ceremony @service) code proof))))
 
   (it "allows only one racing registration for the tenth slot and never an eleventh device"
     (apply seed! @service (map #(str "device-" %) (range 8)))

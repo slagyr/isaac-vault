@@ -91,13 +91,13 @@
 
 (def DEVICE_DATE (DateTimeFormatter/ofPattern "MMM d, uuuu" Locale/ENGLISH))
 
-(defn- device-page [broker]
+(defn- device-page [broker origin]
   (let [format-date (fn [ms] (.format DEVICE_DATE (.atZone (Instant/ofEpochMilli ms) (ZoneId/systemDefault))))
         devices (for [{:keys [label added_at approved_at approvals]} (broker/devices broker)]
                   {:label label :kind :devices :approvals approvals
                    :added (when added_at (str "Added " (format-date added_at)))
                    :used (if approved_at (str "Last approved " (format-date approved_at)) "Not used yet")})]
-    (html (view/devices-page (assoc (page-options broker) :devices devices
+    (html (view/devices-page (assoc (page-options broker) :devices devices :enrollment-address (str origin "/enroll")
                                   :waiting (count (broker/waiting-rows broker)))))))
 
 (defn response [broker origin method path hosts origins]
@@ -111,7 +111,7 @@
                           (html (view/approved-page (assoc (page-options broker) :waiting (count (broker/waiting-rows broker))
                                                           :approvals (mapv #(approved-data now %) (broker/approved broker))))))
             "/activity" (activity-page broker)
-            "/devices" (device-page broker)
+            "/devices" (device-page broker origin)
             "/devices.js" (reply "text/javascript" (resource "devices.js"))
             "/vault.css" (reply "text/css" (resource "vault.css"))
             "/approval.js" (reply "text/javascript" (resource "approval.js"))
@@ -128,8 +128,13 @@
     [:h1 "Register a passkey"]
     [:form {:id "enroll" :class "tag request" :method "post" :autocomplete "off"}
      [:div {:class "facts"}
-      [:label "Key label (only for a code from the root terminal) "
-       [:input {:id "label" :maxlength 64 :pattern "[A-Za-z0-9_\\-]+"}]]
-      [:label "Registration code " [:input {:id "code" :type "password" :required true :maxlength 128}]]]
-     [:button {:type "submit" :class "approve"} "Register passkey"]]
+      [:label "Registration code "
+       [:input {:id "code" :type "text" :required true :maxlength 128
+                :autocorrect "off" :autocapitalize "none" :spellcheck "false"}]]
+      [:div {:id "name-field" :hidden true}
+       [:label "Device name "
+        [:input {:id "label" :disabled true :maxlength 64 :pattern "[A-Za-z0-9_\\-]+"
+                 :aria-describedby "name-hint"}]]
+       [:p {:id "name-hint"} "The code from the terminal doesn’t include a device name."]]]
+     [:button {:type "submit" :class "approve"} "Continue"]]
     [:p {:id "status" :role "status"}]))

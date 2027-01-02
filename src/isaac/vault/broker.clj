@@ -73,7 +73,7 @@
     (try
       (let [ceremony (enrollment/open conn approval-origin enrollment #(.toEpochMilli ^Instant (clock)) witness!
                                       (fn [tx id count] (grants/advance-counter! tx mac-key id count)))
-            ceremony (assoc ceremony :active-keys #(active-registrations conn verifier))]
+            ceremony (assoc ceremony :active-keys #(active-registrations % verifier))]
         (->Broker conn (Object.) (atom {}) {:max-pending max-pending :per-action-per-minute per-action-per-minute}
                   (atom {}) (atom {}) clock verifier policy (aclone ^bytes mac-key) vault executor issue-handle! witness!
                   ceremony (some? enrollment) (atom {})
@@ -684,18 +684,24 @@
                   true)
               (transaction! broker (fn [tx] (grants/revoke! tx mac-key id))))))
 
-(defn- retire-key! [tx {:keys [label] :as registration} signer]
+(defn- retire-key! [tx {:keys [id label] :as registration} signer]
   (when (store/revoke-configured-key! tx registration)
     (store/audit! tx (cond-> {:event :key/revoked :key label} signer (assoc :by signer)))
-    true))
+    id))
+
+(defn- revoke-device! [{:keys [conn registration-ceremony] :as broker} retire!]
+  (revoke! broker
+           #(locking conn
+              (when-let [id (transaction! broker retire!)]
+                (enrollment/void-page-code! registration-ceremony id)
+                true))))
 
 (defn revoke-key! [{:keys [verifier] :as broker} selector]
-  (revoke! broker
-           #(transaction! broker
-              (fn [tx]
-                (let [matches (filter (fn [{:keys [id label]}] (or (= label selector) (= id selector)))
-                                      (active-registrations tx verifier))]
-                  (when (= 1 (count matches)) (retire-key! tx (first matches) nil)))))))
+  (revoke-device! broker
+    (fn [tx]
+      (let [matches (filter (fn [{:keys [id label]}] (or (= label selector) (= id selector)))
+                            (active-registrations tx verifier))]
+        (when (= 1 (count matches)) (retire-key! tx (first matches) nil))))))
 
 (def MAX_DEVICE_CHALLENGES 32)
 
@@ -739,7 +745,7 @@
           (if (= "remove" purpose)
             (when-let [registration (some #(when (= (:id target) (:id %)) %) (active-registrations tx verifier))]
               (retire-key! tx registration signer))
-            signer))))))
+            {:id credential :label signer}))))))
 
 (defn confirm-device! [{:keys [conn lock registration-ceremony device-challenges] :as broker} purpose label challenge proof]
   (locking lock
@@ -748,8 +754,6 @@
       (case purpose
         "add" (locking conn
                 (when-let [signer (transaction! broker verify!)]
-                  (let [code (integrity/nonce)]
-                    (enrollment/issue-page! registration-ceremony (integrity/hash-edn code) label signer)
-                    {:status "issued" :code code})))
-        "remove" (when (revoke! broker #(transaction! broker verify!)) {:status "removed"})
+                  {:status "issued" :code (enrollment/issue-page! registration-ceremony label signer)}))
+        "remove" (when (revoke-device! broker verify!) {:status "removed"})
         nil))))

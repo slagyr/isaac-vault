@@ -157,9 +157,12 @@ test('Chromium enrolls a virtual passkey, approves with it, and denies a separat
     await virtualPasskey(context, page);
 
     await page.goto(`${origin}/enroll`);
-    await page.locator('#label').fill('chromium-fixture');
-    await page.locator('#code').fill(CODE);
-    await page.locator('button[type=submit]').click();
+    assert.equal(await page.getByLabel('Device name').isVisible(), false);
+    await page.getByLabel('Registration code').fill(CODE);
+    await postFromPage(page, '#enroll button', '/register/options', 200);
+    const name = page.getByLabel('Device name');
+    await name.fill('chromium-fixture');
+    await postFromPage(page, '#enroll button', '/register', 200);
     await statusIs(page, 'Passkey registered.');
 
     await page.goto(origin);
@@ -207,7 +210,7 @@ async function exerciseDevices(context, page) {
   await postFromPage(page, '#add-device button', '/devices/confirm', 200);
   await statusIs(page, 'Registration code ready.');
   const code = await page.locator('#registration-code').textContent();
-  assert.ok(code.length >= 14, 'Expected a transferable registration code');
+  assert.match(code, /^(?:[0-9A-HJKMNP-TV-Z]{4}-){3}[0-9A-HJKMNP-TV-Z]{4}$/);
   assert.ok(!page.url().includes(code), 'The code must stay off the URL');
 
   const other = await context.browser().newContext({ignoreHTTPSErrors: true, viewport: {width: 320, height: 760}});
@@ -215,10 +218,19 @@ async function exerciseDevices(context, page) {
   try {
     const tablet = await other.newPage();
     await virtualPasskey(other, tablet);
-    const enrollment = await page.getByRole('link', {name: /registration page/}).getAttribute('href');
-    assert.equal(enrollment, '/enroll');
-    await tablet.goto(new URL(enrollment, origin).href);
-    await tablet.getByLabel('Registration code').fill(code);
+    const address = page.locator('#device-code').getByText(`${origin}/enroll`, {exact: true});
+    assert.equal(await address.isVisible(), true);
+    assert.equal(await page.locator('#device-code').getByRole('link').count(), 0);
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320);
+    await tablet.goto(await address.textContent());
+    const input = tablet.getByLabel('Registration code');
+    assert.equal(await tablet.locator('#enroll input').first().getAttribute('id'), 'code');
+    assert.equal(await input.getAttribute('type'), 'text');
+    assert.equal(await input.getAttribute('autocorrect'), 'off');
+    assert.equal(await input.getAttribute('autocapitalize'), 'none');
+    assert.equal(await tablet.getByLabel('Device name').isVisible(), false);
+    assert.equal(await tablet.evaluate(() => document.documentElement.scrollWidth), 320);
+    await input.fill(code.toLowerCase().replaceAll('-', ''));
     await postFromPage(tablet, '#enroll button', '/register', 200);
     await statusIs(tablet, 'Passkey registered.');
     await tablet.getByRole('link', {name: 'Devices', exact: true}).click();
